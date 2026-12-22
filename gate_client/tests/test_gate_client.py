@@ -20,7 +20,12 @@ from control_server import LocalControlServer, send_control_request
 import doorbell_loop
 import hardware
 import mailbox_monitor
-from rfid_reader import extract_tag_from_frame, verify_tag_with_server
+from rfid_reader import (
+    classify_serial_code,
+    dispatch_serial_code,
+    extract_tag_from_frame,
+    verify_tag_with_server,
+)
 
 
 def test_central_ws_url_derivation_and_gpio_collision_validation(tmp_path: Path):
@@ -36,7 +41,7 @@ def test_central_ws_url_derivation_and_gpio_collision_validation(tmp_path: Path)
     # Ignorowanie starych pól z poprzedniej wersji przy aktualizacji config.local.json
     default_cfg["legacy_unused_field"] = 123
     parsed = GateAppConfig.model_validate(default_cfg)
-    assert parsed.central.gate_id == "przod"
+    assert parsed.central.gate_id == default_cfg["central"]["gate_id"]
 
     # Kolizja linii GPIO musi rzucić błąd walidacji
     default_cfg["gpio"]["gate"]["line"] = default_cfg["gpio"]["button"]["line"]
@@ -263,7 +268,18 @@ def test_local_control_server_and_gate_ctl_cli_commands(tmp_path: Path, capsys):
 
             rc_ring = cli_main(["--socket", ep, "test", "ring"])
             assert rc_ring == 0
-            fake_client.send_ring.assert_called_once_with(include_snapshot=True)
+            fake_client.send_ring.assert_called_once_with(
+                include_snapshot=True, target_id=None, button_label=None
+            )
+
+            fake_client.send_ring.reset_mock()
+            rc_ring_target = cli_main(
+                ["--socket", ep, "test", "ring", "--target", "pietro_1", "--label", "Pierwsze piętro"]
+            )
+            assert rc_ring_target == 0
+            fake_client.send_ring.assert_called_once_with(
+                include_snapshot=True, target_id="pietro_1", button_label="Pierwsze piętro"
+            )
 
             rc_mb = cli_main(["--socket", ep, "test", "mailbox", "sim-full"])
             assert rc_mb == 0
@@ -271,3 +287,71 @@ def test_local_control_server_and_gate_ctl_cli_commands(tmp_path: Path, capsys):
     finally:
         srv.stop()
     _ = capsys.readouterr()
+
+
+def test_serial_buttons_classification_dispatch_and_rfid_passthrough():
+    raw_cfg = json.loads(
+        (Path(__file__).resolve().parent.parent / "config.default.json").read_text(encoding="utf-8")
+    )
+    raw_cfg["serial_buttons"] = {
+        "enabled": True,
+        "cooldown_sec": 2.0,
+        "all_code": "000000000010",
+        "all_comment": "Wszyscy domownicy",
+        "targets": [
+            {"code": "000000000011", "target_id": "pietro_1", "comment": "Pierwsze piętro"},
+            {"code": "12 - Drugie piętro", "target_id": "pietro_2", "comment": ""},
+        ],
+    }
+    cfg = GateAppConfig.model_validate(raw_cfg)
+    assert cfg.serial_buttons.targets[1].code == "000000000012"
+    assert cfg.serial_buttons.targets[1].comment == "Drugie piętro"
+
+    # Kolizja kodu między all_code a targets musi zostać odrzucona przez walidator
+    dup_cfg = json.loads(json.dumps(raw_cfg))
+    dup_cfg["serial_buttons"]["targets"].append(
+        {"code": "000000000010", "target_id": "kolizja", "comment": "Duplikat"}
+    )
+    with pytest.raises(ValidationError):
+        GateAppConfig.model_validate(dup_cfg)
+
+    assert classify_serial_code("000000000010", cfg) == ("ring_all", None)
+    kind_t1, t1 = classify_serial_code("000000000011", cfg)
+    assert kind_t1 == "ring_target" and t1 is not None and t1.target_id == "pietro_1"
+    # Każdy inny kod z tego samego portu szeregowego trafia do auth_server jako karta RFID!
+    assert classify_serial_code("ABCDEF123456", cfg) == ("rfid", None)
+
+    fake_client = MagicMock(spec=CentralClient)
+    fake_client.send_ring.return_value = {"call_id": "c-btn"}
+    fake_cipher = MagicMock(spec=AESCipher)
+
+    orig_sb = hardware.config_manager.settings.serial_buttons
+    hardware.config_manager.settings.serial_buttons = cfg.serial_buttons
+    try:
+        with (
+            patch("rfid_reader.signal_doorbell_pressed") as mock_bell_ok,
+            patch("rfid_reader.verify_tag_with_server", return_value=True) as mock_rfid_srv,
+            patch("rfid_reader.signal_rfid_accepted") as mock_rfid_ok,
+            patch("rfid_reader.set_rfid_waiting_state"),
+        ):
+            # 1. Kod ogólny -> dzwoni do wszystkich, NIE odpytuje auth_server
+            assert dispatch_serial_code("000000000010", cipher=fake_cipher, client=fake_client) == "ring_all"
+            fake_client.send_ring.assert_called_with(
+                include_snapshot=True, target_id=None, button_label="Wszyscy domownicy"
+            )
+            mock_rfid_srv.assert_not_called()
+
+            # 2. Kod piętra -> dzwoni na endpoint /ring/pietro_1, NIE odpytuje auth_server
+            assert dispatch_serial_code("000000000011", cipher=fake_cipher, client=fake_client) == "ring_target"
+            fake_client.send_ring.assert_called_with(
+                include_snapshot=True, target_id="pietro_1", button_label="Pierwsze piętro"
+            )
+            mock_rfid_srv.assert_not_called()
+            assert mock_bell_ok.call_count == 2
+
+            # 3. Nieznany kod (karta RFID) -> trafia do auth_server dokładnie jak dotychczas!
+            assert dispatch_serial_code("ABCDEF123456", cipher=fake_cipher, client=fake_client) == "rfid"
+            mock_rfid_srv.assert_called_once_with("ABCDEF123456", fake_cipher)
+            mock_rfid_ok.assert_called_once()
+    finally:
+        hardware.config_manager.settings.serial_buttons = orig_sb

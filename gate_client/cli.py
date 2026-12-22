@@ -118,6 +118,13 @@ def run_doctor(socket_path: Optional[str]) -> int:
             f"uart={cfg.rfid.serial_port}({uart_ok}), pem={pem_ok}, auth_tcp={cfg.rfid.auth_server_ip}:{cfg.rfid.auth_server_port}({tcp_ok})",
         )
 
+    sb = cfg.serial_buttons
+    _print_check(
+        "UART Serial Buttons",
+        "OK",
+        f"enabled={sb.enabled}, all_code={sb.all_code or 'None'}, targets={len(sb.targets)}",
+    )
+
     # 7. Centrala HTTP Ping
     try:
         ping_res = central_client.ping_central_http()
@@ -229,6 +236,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rfid_l.add_argument("--timeout", type=float, default=15.0)
 
     p_ring = tsub.add_parser("ring", help="Simulate a real doorbell press sent to Centrala.")
+    p_ring.add_argument(
+        "--target",
+        default=None,
+        help="Optional button target_id (e.g. 'pietro_1' or 'all'; omit for general ring).",
+    )
+    p_ring.add_argument(
+        "--label",
+        default=None,
+        help="Optional human-readable label for a new button target.",
+    )
     p_ring.add_argument("--no-snapshot", action="store_true", help="Skip attaching camera JPEG.")
 
     p_rtc = tsub.add_parser("webrtc", help="Join a diagnostic LiveKit room to test camera + AEC audio.")
@@ -413,7 +430,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if tname == "ring":
         res = _execute_action(
-            {"action": "ring", "include_snapshot": not args.no_snapshot},
+            {
+                "action": "ring",
+                "include_snapshot": not args.no_snapshot,
+                "target_id": args.target,
+                "button_label": args.label,
+            },
             standalone=args.standalone,
             socket_path=args.socket,
         )

@@ -168,6 +168,18 @@ class LocalControlServer:
                 "mailbox_enabled": config_manager.settings.mailbox.enabled,
                 "mailbox_sensor_raw": read_mailbox_sensor(),
                 "mailbox_confirmed_state": get_current_mailbox_state(),
+                "serial_buttons": {
+                    "enabled": config_manager.settings.serial_buttons.enabled,
+                    "all_code": config_manager.settings.serial_buttons.all_code,
+                    "targets": [
+                        {
+                            "code": t.code,
+                            "target_id": t.target_id,
+                            "comment": t.comment,
+                        }
+                        for t in config_manager.settings.serial_buttons.targets
+                    ],
+                },
                 "recent_rfid_reads": get_recent_rfid_reads(),
             }
 
@@ -246,7 +258,13 @@ class LocalControlServer:
 
         if action == "ring":
             include_snap = bool(req.get("include_snapshot", True))
-            res = self._client.send_ring(include_snapshot=include_snap)
+            target_id = req.get("target_id")
+            button_label = req.get("button_label")
+            res = self._client.send_ring(
+                include_snapshot=include_snap,
+                target_id=str(target_id) if target_id else None,
+                button_label=str(button_label) if button_label else None,
+            )
             if res is None:
                 return {"ok": False, "error": "Failed sending RING request to Centrala"}
             return {"ok": True, "central_response": res}

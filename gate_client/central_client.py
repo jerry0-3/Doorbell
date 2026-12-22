@@ -176,10 +176,27 @@ class CentralClient:
     def _headers(self) -> Dict[str, str]:
         return {"X-Gate-Secret": config_manager.settings.central.shared_secret}
 
-    def send_ring(self, include_snapshot: bool = True) -> Optional[Dict[str, Any]]:
-        """Captures an optional JPEG snapshot and sends `POST /internal/gates/{gate_id}/ring`."""
+    def send_ring(
+        self,
+        include_snapshot: bool = True,
+        target_id: Optional[str] = None,
+        button_label: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Captures an optional JPEG snapshot and notifies Centrala of a doorbell press:
+          - general ring (`target_id=None` or `'all'`): `POST /internal/gates/{gate_id}/ring`
+          - targeted button ring (`target_id='pietro_1'`): `POST /internal/gates/{gate_id}/ring/{target_id}`
+        """
         cfg = config_manager.settings.central
-        url = f"{cfg.effective_base_url}/internal/gates/{cfg.gate_id}/ring"
+        clean_target = (target_id or "").strip()
+        if clean_target and clean_target != "all":
+            url = f"{cfg.effective_base_url}/internal/gates/{cfg.gate_id}/ring/{clean_target}"
+        else:
+            url = f"{cfg.effective_base_url}/internal/gates/{cfg.gate_id}/ring"
+
+        params: Dict[str, str] = {}
+        if button_label and button_label.strip():
+            params["label"] = button_label.strip()
 
         snapshot_bytes: Optional[bytes] = None
         if include_snapshot:
@@ -193,6 +210,7 @@ class CentralClient:
                 resp = requests.post(
                     url,
                     headers=self._headers(),
+                    params=params or None,
                     files={"snapshot": ("snapshot.jpg", snapshot_bytes, "image/jpeg")},
                     timeout=cfg.request_timeout_sec,
                 )
@@ -200,13 +218,15 @@ class CentralClient:
                 resp = requests.post(
                     url,
                     headers=self._headers(),
+                    params=params or None,
                     timeout=cfg.request_timeout_sec,
                 )
             resp.raise_for_status()
             body = resp.json()
             logger.info(
-                "Doorbell RING accepted by Centrala (call_id=%s, snapshot=%s).",
+                "Doorbell RING accepted by Centrala (call_id=%s, target=%s, snapshot=%s).",
                 body.get("call_id"),
+                clean_target or "all",
                 bool(snapshot_bytes),
             )
             return body

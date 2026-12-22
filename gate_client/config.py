@@ -113,6 +113,77 @@ class SoundsConfig(BaseModel):
     transfer: Optional[str] = None
 
 
+def _normalize_serial_hex_code(raw: str) -> str:
+    """Normalizes a 12-character ASCII HEX code (allows optional inline comment after space/dash)."""
+    part = raw.strip().split(None, 1)[0].split("-", 1)[0].strip().upper()
+    if not part:
+        raise ValueError("Serial button HEX code cannot be empty")
+    int(part, 16)
+    if len(part) > 12:
+        raise ValueError(f"Serial button HEX code '{part}' exceeds 12 hex characters")
+    return part.zfill(12)
+
+
+class SerialButtonTargetConfig(BaseModel):
+    """Single targeted intercom button code read from the shared UART serial port."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    code: str
+    target_id: str = Field(pattern=r"^[a-z0-9_-]{1,32}$")
+    comment: str = ""
+
+    @model_validator(mode="after")
+    def validate_and_normalize(self) -> "SerialButtonTargetConfig":
+        if self.target_id == "all":
+            raise ValueError("target_id 'all' is reserved for serial_buttons.all_code")
+        raw = self.code.strip()
+        # Pozwalamy na zapis "000000000001 - Pierwsze piętro" jeśli pole comment jest puste
+        if not self.comment and (" " in raw or "-" in raw):
+            pieces = raw.replace("-", " ", 1).split(None, 1)
+            if len(pieces) == 2:
+                self.comment = pieces[1].lstrip("-# ").strip()
+        self.code = _normalize_serial_hex_code(raw)
+        return self
+
+
+class SerialButtonsConfig(BaseModel):
+    """
+    Multi-button intercom definitions sharing the UART serial port with the RFID reader:
+      - `all_code`: triggers a general ring to all recipients (identical to GPIO pin 13 button)
+      - `targets`: list of targeted button codes with comments (e.g. first floor, second floor)
+      - any other 12-HEX code received on UART is forwarded to `auth_server` as an RFID card.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = True
+    cooldown_sec: float = Field(default=2.0, gt=0.0)
+    all_code: Optional[str] = None
+    all_comment: str = "Wszyscy (przycisk ogólny)"
+    targets: List[SerialButtonTargetConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_unique_codes(self) -> "SerialButtonsConfig":
+        seen: Dict[str, str] = {}
+        if self.all_code is not None:
+            cleaned = self.all_code.strip()
+            if not cleaned:
+                self.all_code = None
+            else:
+                self.all_code = _normalize_serial_hex_code(cleaned)
+                seen[self.all_code] = "serial_buttons.all_code"
+
+        for idx, t in enumerate(self.targets):
+            if t.code in seen:
+                raise ValueError(
+                    f"Duplicate serial button code '{t.code}' between '{seen[t.code]}' "
+                    f"and 'serial_buttons.targets[{idx}] ({t.target_id})'!"
+                )
+            seen[t.code] = f"serial_buttons.targets[{idx}] ({t.target_id})"
+        return self
+
+
 class RfidConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -147,6 +218,7 @@ class GateAppConfig(BaseModel):
     gpio: GpioConfig
     sounds: SoundsConfig
     rfid: RfidConfig
+    serial_buttons: SerialButtonsConfig = Field(default_factory=SerialButtonsConfig)
     mailbox: MailboxConfig = Field(default_factory=MailboxConfig)
 
     @model_validator(mode="after")

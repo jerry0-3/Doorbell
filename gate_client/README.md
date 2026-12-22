@@ -22,15 +22,33 @@ Komunikuje się wyłącznie w sieci LAN z **DoorbellCentral** (HTTP + WebSocket)
    ```json
    {
      "central": {
-       "gate_id": "przod",
-       "base_url": "http://10.47.34.46:8000",
+       "gate_id": "front",
+       "base_url": "http://10.47.34.48:8000",
        "shared_secret": "WKLEJ_KLUCZ_Z_PANELU_ADMINA"
+     },
+     "serial_buttons": {
+       "enabled": true,
+       "all_code": "000000000000",
+       "all_comment": "Przycisk ogólny (wszyscy)",
+       "targets": [
+         {
+           "code": "000000000001",
+           "target_id": "pietro_1",
+           "comment": "Pierwsze piętro"
+         },
+         {
+           "code": "000000000002",
+           "target_id": "pietro_2",
+           "comment": "Drugie piętro"
+         }
+       ]
      },
      "mailbox": {
        "enabled": true
      }
    }
    ```
+   *(Wszystkie pozostałe 12-znakowe kody HEX odczytane na tym samym porcie szeregowym UART są automatycznie przekazywane jako karty RFID do `auth_server`.)*
 
 4. Skopiuj usługę `etc_systemd_system_doorbell.service` do `/etc/systemd/system/doorbell.service` i uruchom:
    ```bash
@@ -78,7 +96,8 @@ chmod +x gate_client/gate-ctl
 ./gate_client/gate-ctl test rfid-verify 00001234ABCD
 ./gate_client/gate-ctl test rfid-listen --timeout 15
 
-# Symulacja pełnego dzwonka do Centrali (wybudza telefony!) oraz test pokoju LiveKit WebRTC
+# Symulacja pełnego dzwonka do Centrali (ogólny lub konkretny przycisk) oraz test pokoju LiveKit WebRTC
 ./gate_client/gate-ctl test ring
+./gate_client/gate-ctl test ring --target pietro_1 --label "Pierwsze piętro"
 ./gate_client/gate-ctl test webrtc --seconds 10
 ```
