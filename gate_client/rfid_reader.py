@@ -1,14 +1,16 @@
 """
-Moduł obsługi czytnika kart RFID na porcie szeregowym (UART)
-oraz weryfikacji kart na serwerze TCP z użyciem klucza AES-256-GCM z pliku .pem.
+UART RFID card reader + encrypted TCP AES-256-GCM verification with `auth_server`.
+Note: `auth_server` protocol remains 100% unchanged for compatibility with the 32-bit ARM host.
 """
 
+from collections import deque
+from datetime import datetime
 import logging
 import secrets
 import socket
+import threading
 import time
-from datetime import datetime
-from typing import Optional
+from typing import Any, Deque, Dict, List, Optional
 
 import serial
 
@@ -16,15 +18,15 @@ from common.crypto import (
     ACCESS_GRANTED_CODE,
     AESCipher,
     ENCRYPTED_PACKET_SIZE,
-    parse_and_validate_frame
+    parse_and_validate_frame,
 )
 from config import config_manager
 from hardware import (
     set_rfid_waiting_state,
     signal_rfid_accepted,
-    signal_rfid_rejected
+    signal_rfid_rejected,
 )
-from lin_phone import set_linphone_mute
+from media_bridge import media_bridge
 
 logger = logging.getLogger("vbram_log")
 
@@ -32,9 +34,28 @@ STX_BYTE = 0x02
 ETX_BYTE = 0x03
 RFID_FRAME_LENGTH = 14
 
+_recent_reads_lock = threading.Lock()
+_recent_reads: Deque[Dict[str, Any]] = deque(maxlen=25)
+
+
+def get_recent_rfid_reads() -> List[Dict[str, Any]]:
+    with _recent_reads_lock:
+        return list(_recent_reads)
+
+
+def _record_rfid_event(tag_hex: str, granted: bool) -> None:
+    with _recent_reads_lock:
+        _recent_reads.append(
+            {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "tag_hex": tag_hex,
+                "granted": granted,
+            }
+        )
+
 
 def extract_tag_from_frame(raw_frame: bytes) -> Optional[str]:
-    """Waliduje 14-bajtową ramkę UART (0x02 + 12 znaków ASCII HEX + 0x03)."""
+    """Validates a 14-byte UART frame (0x02 + 12 ASCII HEX chars + 0x03)."""
     if len(raw_frame) < RFID_FRAME_LENGTH:
         return None
 
@@ -42,7 +63,7 @@ def extract_tag_from_frame(raw_frame: bytes) -> Optional[str]:
     if start_idx == -1 or len(raw_frame) < start_idx + RFID_FRAME_LENGTH:
         return None
 
-    frame = raw_frame[start_idx:start_idx + RFID_FRAME_LENGTH]
+    frame = raw_frame[start_idx : start_idx + RFID_FRAME_LENGTH]
     if frame[0] != STX_BYTE or frame[13] != ETX_BYTE:
         return None
 
@@ -54,65 +75,70 @@ def extract_tag_from_frame(raw_frame: bytes) -> Optional[str]:
         return None
 
 
-def verify_tag_with_server(tag_hex: str, cipher: AESCipher) -> bool:
-    """Wysyła zaszyfrowane zapytanie z numerem karty do serwera i sprawdza werdykt."""
+def verify_tag_with_server(tag_hex: str, cipher: Optional[AESCipher] = None) -> bool:
+    """Sends an AES-256-GCM encrypted tag query to `auth_server` and checks the verdict."""
     rfid_cfg = config_manager.settings.rfid
+    clean_tag = tag_hex.strip().upper().zfill(12)
+    int(clean_tag, 16)
+
+    if cipher is None:
+        cipher = AESCipher.from_pem_file(rfid_cfg.aes_key_pem_path)
+
     seed_hex = f"{secrets.randbits(24):08X}"
     timestamp_str = datetime.now().strftime("%Y%m%d%H%M%S")
 
-    plaintext = f"{seed_hex}{tag_hex}{timestamp_str}"
+    plaintext = f"{seed_hex}{clean_tag}{timestamp_str}"
     encrypted_request = cipher.encrypt_payload(plaintext)
 
     try:
         with socket.create_connection(
-                (rfid_cfg.auth_server_ip, rfid_cfg.auth_server_port),
-                timeout=rfid_cfg.socket_timeout_sec
+            (rfid_cfg.auth_server_ip, rfid_cfg.auth_server_port),
+            timeout=rfid_cfg.socket_timeout_sec,
         ) as sock:
             sock.sendall(encrypted_request)
             response_bytes = sock.recv(1024)
     except OSError as err:
-        logger.error(f"Błąd połączenia z serwerem RFID ({rfid_cfg.auth_server_ip}): {err}")
+        logger.error("Error connecting to RFID auth_server (%s): %s", rfid_cfg.auth_server_ip, err)
         return False
 
     if len(response_bytes) != ENCRYPTED_PACKET_SIZE:
-        logger.warning(f"Nieprawidłowa długość odpowiedzi z serwera ({len(response_bytes)} B).")
+        logger.warning("Unexpected response length from auth_server (%d B).", len(response_bytes))
         return False
 
     decrypted_response = cipher.decrypt_payload(response_bytes)
     if not decrypted_response:
-        logger.warning("Błąd deszyfrowania odpowiedzi z serwera (sprawdź plik .pem).")
+        logger.warning("Failed decrypting auth_server response (check .pem key).")
         return False
 
     parsed = parse_and_validate_frame(
         decrypted_response,
-        max_time_drift_sec=rfid_cfg.max_time_drift_sec
+        max_time_drift_sec=rfid_cfg.max_time_drift_sec,
     )
     if not parsed:
-        logger.warning("Odrzucono odpowiedź serwera: przekroczona różnica czasu lub zła ramka.")
+        logger.warning("Rejected auth_server response: clock drift exceeded or bad frame.")
         return False
 
     resp_seed, status_code = parsed
     if resp_seed != seed_hex:
-        logger.warning("Odrzucono odpowiedź serwera: niezgodny seed.")
+        logger.warning("Rejected auth_server response: mismatched seed.")
         return False
 
     return status_code == ACCESS_GRANTED_CODE
 
 
 def run_rfid_reader_loop() -> None:
-    """Pętla główna wątku czytnika kart RFID."""
+    """Main background loop reading RFID cards from UART."""
     rfid_cfg = config_manager.settings.rfid
     if not rfid_cfg.enabled:
-        logger.info("Moduł czytnika RFID jest wyłączony w konfiguracji.")
+        logger.info("RFID reader module is disabled in configuration.")
         return
 
     try:
         cipher = AESCipher.from_pem_file(rfid_cfg.aes_key_pem_path)
     except Exception as err:
-        logger.error(f"Nie udało się wczytać klucza AES z pliku PEM: {err}")
+        logger.error("Failed to load AES key from PEM file: %s", err)
         return
 
-    # Inicjalizacja zmiennych filtrujących powtórne odczyty tej samej karty
     last_tag_hex: Optional[str] = None
     last_tag_time: float = 0.0
     loaded_pem_path = rfid_cfg.aes_key_pem_path
@@ -120,11 +146,11 @@ def run_rfid_reader_loop() -> None:
     while True:
         try:
             with serial.Serial(
-                    port=rfid_cfg.serial_port,
-                    baudrate=rfid_cfg.baudrate,
-                    timeout=1.0
+                port=rfid_cfg.serial_port,
+                baudrate=rfid_cfg.baudrate,
+                timeout=1.0,
             ) as ser:
-                logger.info(f"Czytnik RFID gotowy na porcie {ser.name}.")
+                logger.info("RFID reader ready on port %s.", ser.name)
 
                 while True:
                     first_byte = ser.read(1)
@@ -143,36 +169,36 @@ def run_rfid_reader_loop() -> None:
 
                         last_tag_hex = tag_hex
                         last_tag_time = now
+                        logger.info("RFID tag scanned: %s", tag_hex)
 
-                        logger.info(f"Odczytano kartę RFID: {tag_hex}")
-
-                        # Przeładowanie klucza .pem, jeśli jego ścieżka zmieniła się przez hot-reload
-                        latest_pem_path = rfid_cfg.aes_key_pem_path
+                        latest_pem_path = config_manager.settings.rfid.aes_key_pem_path
                         if latest_pem_path != loaded_pem_path:
                             cipher = AESCipher.from_pem_file(latest_pem_path)
                             loaded_pem_path = latest_pem_path
-                            logger.info(f"Przeładowano klucz AES z pliku: {loaded_pem_path}")
+                            logger.info("Reloaded AES key from '%s'.", loaded_pem_path)
 
-                        # 1. Dioda niebieska przechodzi w stan ciągłego świecenia
                         set_rfid_waiting_state()
 
-                        # 2. Odpytanie serwera i odpowiednia sygnalizacja (5s)
-                        # noinspection bad-argument-type
-                        if verify_tag_with_server(tag_hex, cipher):
-                            logger.info(f"Karta {tag_hex} zaakceptowana. Otwieranie bramy.")
-                            set_linphone_mute(True)
-                            signal_rfid_accepted()
-                            set_linphone_mute(False)
+                        granted = verify_tag_with_server(tag_hex, cipher)
+                        _record_rfid_event(tag_hex, granted)
+
+                        if granted:
+                            logger.info("Card %s accepted. Opening gate.", tag_hex)
+                            media_bridge.set_mic_muted(True)
+                            try:
+                                signal_rfid_accepted()
+                            finally:
+                                media_bridge.set_mic_muted(False)
                         else:
-                            logger.info(f"Karta {tag_hex} odrzucona.")
+                            logger.info("Card %s rejected.", tag_hex)
                             signal_rfid_rejected()
 
                     ser.reset_input_buffer()
                     time.sleep(0.3)
 
         except serial.SerialException as err:
-            logger.error(f"Błąd portu szeregowego ({rfid_cfg.serial_port}): {err}. Ponowienie za 10s...")
+            logger.error("Serial port error (%s): %s. Retrying in 10s...", rfid_cfg.serial_port, err)
             time.sleep(10.0)
         except Exception as err:
-            logger.error(f"Nieoczekiwany błąd w wątku RFID: {err}")
+            logger.error("Unexpected error in RFID loop: %s", err)
             time.sleep(5.0)

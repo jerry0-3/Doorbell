@@ -1,40 +1,58 @@
 #!/usr/bin/env python3
 """
-Główny punkt wejścia klienta bramy.
-Uruchamia w osobnych wątkach:
-  1. Serwer HTTP (Flask) do obsługi decyzji z telefonu.
-  2. Czytnik kart RFID (UART + klient TCP AES-256-GCM).
-  3. Pętlę główną (przycisk dzwonka + nasłuch DTMF Linphone).
+Main entry point for the overhauled Doorbell gate agent (`gate_client`).
+Starts:
+  1. Persistent WebSocket control connection to DoorbellCentral (`central_client`).
+  2. Local Unix Domain Socket server (`control_server`) for SSH self-tests via `gate-ctl`.
+  3. UART RFID card reader (`rfid_reader` -> encrypted TCP to `auth_server`).
+  4. Optional mailbox sensor monitor (`mailbox_monitor` -> reports to Centrala).
+  5. Physical doorbell button & status LED loop (`doorbell_loop`).
 """
 
 import atexit
 import logging
 import os
+from pathlib import Path
 import signal
 import sys
 import threading
 
 import psutil
 
-from config import config_manager
-from hardware import cleanup_gpio, init_gpio, handle_gpio_config_reload
-from lin_phone import run_doorbell_controller
-from rfid_reader import run_rfid_reader_loop
-from mailbox_monitor import run_mailbox_monitor_loop
-from server import run_http_server
+THIS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = THIS_DIR.parent
+for p in (str(THIS_DIR), str(REPO_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-logging.basicConfig(
-    format="%(asctime)-15s %(levelname)s: %(message)s",
-    filename=config_manager.settings.app_log_path,
-    level=logging.INFO
-)
+from central_client import central_client  # noqa: E402
+from config import config_manager  # noqa: E402
+from control_server import LocalControlServer  # noqa: E402
+from doorbell_loop import run_doorbell_controller  # noqa: E402
+from hardware import cleanup_gpio, handle_gpio_config_reload, init_gpio  # noqa: E402
+from mailbox_monitor import run_mailbox_monitor_loop  # noqa: E402
+from media_bridge import media_bridge  # noqa: E402
+from rfid_reader import run_rfid_reader_loop  # noqa: E402
+
+log_path = Path(config_manager.settings.app_log_path)
+try:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        format="%(asctime)-15s %(levelname)s: %(message)s",
+        filename=str(log_path),
+        level=logging.INFO,
+    )
+except OSError:
+    logging.basicConfig(
+        format="%(asctime)-15s %(levelname)s: %(message)s",
+        level=logging.INFO,
+    )
+
 logger = logging.getLogger("vbram_log")
-
-log_file_handle = None
+_control_srv: LocalControlServer | None = None
 
 
 def is_already_running(script_name: str) -> bool:
-    """Weryfikuje, czy inna kopia procesu już działa."""
     current_pid = os.getpid()
     for proc in psutil.process_iter(["name", "cmdline", "pid"]):
         try:
@@ -47,26 +65,24 @@ def is_already_running(script_name: str) -> bool:
 
 
 def cleanup() -> None:
-    """Zwalnia linie GPIO i zamyka plik logów przy wyjściu."""
-    logger.info("Zamykanie systemu bramy - zwalnianie zasobów...")
+    logger.info("Shutting down gate_client — releasing media, sockets, and GPIO...")
+    if _control_srv is not None:
+        _control_srv.stop()
+    central_client.stop()
+    media_bridge.leave_call()
     cleanup_gpio()
-    # noinspection unresolved-references
-    if log_file_handle and not log_file_handle.closed:
-        # noinspection unreachable-code
-        log_file_handle.close()
     logging.shutdown()
 
 
-# noinspection unused-parameter
-def signal_handler(signum, frame) -> None:
+def signal_handler(_signum, _frame) -> None:
     sys.exit(0)
 
 
 def main() -> None:
-    global log_file_handle
+    global _control_srv
 
     if is_already_running(os.path.basename(__file__)):
-        print("Inna instancja programu już działa. Zamykanie.")
+        print("Another instance of gate_client is already running. Exiting.")
         sys.exit(1)
 
     atexit.register(cleanup)
@@ -76,37 +92,36 @@ def main() -> None:
     init_gpio()
     config_manager.register_reload_callback(handle_gpio_config_reload)
 
-    if not os.path.isfile(config_manager.settings.sip.linphone_log_path):
-        logger.error(f"Brak pliku logu Linphone: {config_manager.settings.sip.linphone_log_path}")
-        sys.exit(1)
+    # 1. Połączenie sterujące WebSocket do Centrali
+    central_client.start_background()
 
-    log_file_handle = open(config_manager.settings.sip.linphone_log_path, "r")
-    log_file_handle.seek(0, os.SEEK_END)
+    # 2. Lokalne gniazdo Unix dla narzędzia diagnostycznego SSH `gate-ctl`
+    _control_srv = LocalControlServer()
+    _control_srv.start_background()
 
-    # 1. Wątek serwera HTTP (decyzje z powiadomień i aplikacji)
-    threading.Thread(
-        target=run_http_server,
-        name="HTTPServerThread",
-        daemon=True
-    ).start()
-
-    # 2. Wątek czytnika kart RFID
+    # 3. Wątek czytnika kart RFID (niezależny protokół TCP AES-256-GCM z auth_server)
     threading.Thread(
         target=run_rfid_reader_loop,
         name="RFIDReaderThread",
-        daemon=True
+        daemon=True,
     ).start()
 
-    # 3. Wątek skrzynki na listy
+    # 4. Wątek monitora skrzynki na listy (wysyłka stanu do Centrali)
     threading.Thread(
         target=run_mailbox_monitor_loop,
-        name="MailboxThread", daemon=True
+        args=(central_client.report_mailbox_state,),
+        name="MailboxThread",
+        daemon=True,
     ).start()
 
-    logger.info("Wszystkie moduły bramy zostały uruchomione.")
+    logger.info(
+        "All gate_client modules started (gate_id='%s', central='%s').",
+        config_manager.settings.central.gate_id,
+        config_manager.settings.central.effective_base_url,
+    )
 
-    # 3. Pętla główna przycisku i DTMF
-    run_doorbell_controller(log_file_handle)
+    # 5. Pętla główna przycisku dzwonka i diody statusu
+    run_doorbell_controller(central_client)
 
 
 if __name__ == "__main__":

@@ -1,52 +1,97 @@
 """
-Modele konfiguracyjne Pydantic dla klienta bramy oraz menedżer gorącego
-przeładowywania (hot-reload) konfiguracji na podstawie st_mtime i rozmiaru pliku.
+Pydantic v2 configuration models for gate_client with mtime/size hot-reload.
 """
 
 import logging
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Callable, Dict, List, Literal, Optional, Tuple
-from pydantic import BaseModel, Field, model_validator
 
-from common.config_loader import load_config
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# Upewniamy się, że katalog główny repozytorium (zawierający pakiet common/) jest w sys.path
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from common.config_loader import load_config  # noqa: E402
 
 logger = logging.getLogger("vbram_log")
 
 
-class HttpServerConfig(BaseModel):
-    ip: str
-    port: int = Field(ge=1, le=65535)
+class CentralServerConfig(BaseModel):
+    """Configuration for connecting the gate agent to DoorbellCentral in LAN."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    gate_id: str = Field(default="przod", min_length=2, max_length=32)
+    base_url: str = "http://10.47.34.46:8000"
+    ws_url: Optional[str] = None
+    shared_secret: str = "CHANGE_ME_FROM_ADMIN_PANEL"
+    request_timeout_sec: float = Field(default=4.0, gt=0.0)
+    reconnect_min_sec: float = Field(default=1.0, gt=0.0)
+    reconnect_max_sec: float = Field(default=15.0, gt=0.0)
+    ping_interval_sec: float = Field(default=20.0, gt=1.0)
+
+    @property
+    def effective_base_url(self) -> str:
+        return self.base_url.rstrip("/")
+
+    @property
+    def effective_ws_url(self) -> str:
+        if self.ws_url:
+            return self.ws_url.rstrip("/")
+        base = self.effective_base_url
+        if base.startswith("https://"):
+            ws_base = "wss://" + base[len("https://") :]
+        elif base.startswith("http://"):
+            ws_base = "ws://" + base[len("http://") :]
+        else:
+            ws_base = f"ws://{base}"
+        return f"{ws_base}/internal/gates/{self.gate_id}/ws"
 
 
-class NotificationConfig(BaseModel):
-    broker_url: str
-    doorbell_topic: str
-    doorbell_priority: int = Field(default=5, ge=1, le=5)
+class MediaConfig(BaseModel):
+    """USB camera snapshot & LiveKit WebRTC audio/video stream settings."""
 
+    model_config = ConfigDict(extra="ignore")
 
-class SipConfig(BaseModel):
-    default_dial_number: str
-    linphone_log_path: str
-    magic_dtmf_regex: str
-    max_inter_digit_sec: float = Field(gt=0.0)
+    camera_enabled: bool = True
+    camera_device: str = "/dev/video0"
+    width: int = Field(default=640, ge=160, le=1920)
+    height: int = Field(default=480, ge=120, le=1080)
+    fps: int = Field(default=15, ge=5, le=60)
+    jpeg_quality: int = Field(default=80, ge=30, le=98)
+    warmup_frames: int = Field(default=2, ge=0, le=10)
+
+    audio_enabled: bool = True
+    audio_sample_rate: int = Field(default=48000, ge=8000, le=48000)
+    audio_channels: int = Field(default=1, ge=1, le=2)
+    # Wirtualne urządzenia PipeWire z modułem echo-cancel (fallback na domyślne ALSA/PipeWire)
+    audio_input_device: Optional[str] = "doorbell_aec_source"
+    audio_output_device: Optional[str] = "doorbell_aec_sink"
 
 
 class GpioOutputConfig(BaseModel):
-    """Konfiguracja pojedynczego wyjścia GPIO z możliwością ustawienia active_low."""
+    model_config = ConfigDict(extra="ignore")
+
     line: int = Field(ge=0)
     active_low: bool = False
 
 
 class GpioInputConfig(BaseModel):
-    """Konfiguracja pojedynczego wejścia GPIO z active_low oraz rezystorem pull-up/down."""
+    model_config = ConfigDict(extra="ignore")
+
     line: int = Field(ge=0)
     active_low: bool = True
     bias: Literal["pull_up", "pull_down", "disabled"] = "pull_up"
 
 
 class GpioConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     chip_path: str
     consumer_name: str
     button: GpioInputConfig
@@ -58,15 +103,19 @@ class GpioConfig(BaseModel):
 
 
 class SoundsConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     silence: str
     confirm: str
     reject: str
     gate_open: str
-    # Opcjonalny plik WAV dla dzwonka; jeśli None, użyty zostanie dźwięk 'confirm'
     doorbell: Optional[str] = None
+    transfer: Optional[str] = None
 
 
 class RfidConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     enabled: bool = True
     serial_port: str
     baudrate: int = 9600
@@ -78,32 +127,31 @@ class RfidConfig(BaseModel):
 
 
 class MailboxConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     enabled: bool = False
     sensor: GpioInputConfig = GpioInputConfig(line=19, active_low=True, bias="pull_up")
     led: Optional[GpioOutputConfig] = GpioOutputConfig(line=20, active_low=True)
     debounce_sec: float = Field(default=2.0, gt=0.0)
-    topic: str = "mailbox_alerts"
-    priority: int = Field(default=3, ge=1, le=5)
-    title: str = "Skrzynka na listy"
-    message: str = "W skrzynce znajduje się nowa korespondencja."
 
 
 class GateAppConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     app_log_path: str
+    control_socket_path: str = "/run/doorbell/gate-ctl.sock"
     gate_hold_time_sec: float = Field(gt=0.0)
     doorbell_feedback_sec: float = Field(default=20.0, gt=0.0)
-    token_ttl_seconds: float = Field(gt=0.0)
-    http_server: HttpServerConfig
-    notification: NotificationConfig
-    sip: SipConfig
+    central: CentralServerConfig = Field(default_factory=CentralServerConfig)
+    media: MediaConfig = Field(default_factory=MediaConfig)
     gpio: GpioConfig
     sounds: SoundsConfig
     rfid: RfidConfig
-    mailbox: MailboxConfig
+    mailbox: MailboxConfig = Field(default_factory=MailboxConfig)
 
     @model_validator(mode="after")
     def validate_unique_gpio_lines(self) -> "GateAppConfig":
-        """Blokuje przypadkowe przypisanie tego samego pinu GPIO do dwóch różnych funkcji."""
+        """Prevents accidental assignment of the same GPIO line to multiple functions."""
         assigned: Dict[int, str] = {}
 
         candidates: List[Tuple[str, Optional[BaseModel]]] = [
@@ -121,13 +169,11 @@ class GateAppConfig(BaseModel):
         for name, pin_cfg in candidates:
             if pin_cfg is None:
                 continue
-            # noinspection unresolved-references
-            line_num = pin_cfg.line
+            line_num = pin_cfg.line  # type: ignore[attr-defined]
             if line_num in assigned:
                 raise ValueError(
-                    f"Kolizja pinów GPIO! Linia {line_num} jest przypisana jednocześnie do "
-                    f"'{assigned[line_num]}' oraz '{name}'. Jeśli element współdzieli pin sprzętowo "
-                    f"(np. zielona dioda z bramą), ustaw dla niego wartość null."
+                    f"GPIO line collision! Line {line_num} is assigned to both "
+                    f"'{assigned[line_num]}' and '{name}'. Set null if shared in hardware."
                 )
             assigned[line_num] = name
 
@@ -141,69 +187,67 @@ LOCAL_CFG_PATH = BASE_DIR / "config.local.json"
 ReloadCallback = Callable[[GateAppConfig, GateAppConfig], None]
 
 
-def _get_files_signature() -> Tuple[Tuple[float, int], Tuple[float, int]]:
-    """Pobiera (mtime, size) obu plików JSON bez ich otwierania."""
+def _get_files_signature(
+    default_path: Path = DEFAULT_CFG_PATH, local_path: Path = LOCAL_CFG_PATH
+) -> Tuple[Tuple[float, int], Tuple[float, int]]:
     def _stat_pair(path: Path) -> Tuple[float, int]:
         if not path.exists():
             return 0.0, 0
         st = path.stat()
         return st.st_mtime, st.st_size
 
-    return _stat_pair(DEFAULT_CFG_PATH), _stat_pair(LOCAL_CFG_PATH)
+    return _stat_pair(default_path), _stat_pair(local_path)
 
 
 class HotReloadGateConfigManager:
-    """
-    Zarządza konfiguracją klienta bramy w pamięci RAM.
-    Sprawdza sygnaturę plików (mtime, size) nie częściej niż co `check_interval_sec`.
-    W razie wykrycia zmian przeładowuje ustawienia i powiadamia zarejestrowane moduły.
-    """
+    """Manages gate configuration in memory with lightweight mtime+size hot-reloading."""
 
-    def __init__(self, check_interval_sec: float = 2.0) -> None:
+    def __init__(
+        self,
+        check_interval_sec: float = 2.0,
+        default_path: Path = DEFAULT_CFG_PATH,
+        local_path: Path = LOCAL_CFG_PATH,
+    ) -> None:
         self._lock = threading.Lock()
         self._check_interval_sec = check_interval_sec
+        self._default_path = default_path
+        self._local_path = local_path
         self._last_check_time: float = 0.0
         self._callbacks: List[ReloadCallback] = []
         self._settings: GateAppConfig = load_config(
-            GateAppConfig, DEFAULT_CFG_PATH, LOCAL_CFG_PATH
+            GateAppConfig, self._default_path, self._local_path
         )
-        self._file_signature = _get_files_signature()
+        self._file_signature = _get_files_signature(self._default_path, self._local_path)
 
     @property
     def settings(self) -> GateAppConfig:
-        """Zwraca aktualnie aktywną, zwalidowaną konfigurację."""
         return self._settings
 
     def register_reload_callback(self, callback: ReloadCallback) -> None:
-        """Rejestruje funkcję wywoływaną po każdym udanym przeładowaniu konfiguracji."""
         with self._lock:
             self._callbacks.append(callback)
 
     def check_and_reload(self, force: bool = False) -> bool:
-        """
-        Sprawdza, czy pliki konfiguracyjne uległy modyfikacji i bezpiecznie je przeładowuje.
-        Zwraca True, jeśli załadowano nową wersję konfiguracji.
-        """
         now = time.monotonic()
         if not force and (now - self._last_check_time) < self._check_interval_sec:
             return False
 
         self._last_check_time = now
-        current_sig = _get_files_signature()
+        current_sig = _get_files_signature(self._default_path, self._local_path)
         if current_sig == self._file_signature:
             return False
 
         with self._lock:
-            current_sig = _get_files_signature()
+            current_sig = _get_files_signature(self._default_path, self._local_path)
             if current_sig == self._file_signature:
                 return False
 
             try:
-                new_cfg = load_config(GateAppConfig, DEFAULT_CFG_PATH, LOCAL_CFG_PATH)
+                new_cfg = load_config(GateAppConfig, self._default_path, self._local_path)
             except Exception as err:
                 logger.error(
-                    f"Błąd składni lub walidacji przy przeładowywaniu konfiguracji "
-                    f"(zachowano poprzedni stan): {err}"
+                    "Configuration validation error during hot-reload (keeping previous state): %s",
+                    err,
                 )
                 self._file_signature = current_sig
                 return False
@@ -213,18 +257,16 @@ class HotReloadGateConfigManager:
             self._file_signature = current_sig
             callbacks = list(self._callbacks)
 
-        logger.info("Wykryto zmianę konfiguracji – przeładowano ustawienia bramy na gorąco.")
+        logger.info("Gate configuration hot-reloaded successfully.")
 
-        if old_cfg.http_server.port != new_cfg.http_server.port:
-            logger.warning("Zmiana portu serwera HTTP wymaga restartu usługi.")
         if old_cfg.rfid.serial_port != new_cfg.rfid.serial_port:
-            logger.warning("Zmiana portu szeregowego RFID wymaga restartu usługi.")
+            logger.warning("Changing RFID serial_port requires restarting the service.")
 
         for cb in callbacks:
             try:
                 cb(old_cfg, new_cfg)
             except Exception as err:
-                logger.error(f"Błąd w callbacku po przeładowaniu konfiguracji: {err}")
+                logger.error("Error in hot-reload callback: %s", err)
 
         return True
 

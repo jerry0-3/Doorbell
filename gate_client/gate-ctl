@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Wrapper CLI do zdalnych testów funkcji bramy po SSH (np. ./gate-ctl doctor)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "${SCRIPT_DIR}/venv/bin/python" ]]; then
+    PYTHON_BIN="${SCRIPT_DIR}/venv/bin/python"
+elif [[ -x "${SCRIPT_DIR}/../venv/bin/python" ]]; then
+    PYTHON_BIN="${SCRIPT_DIR}/../venv/bin/python"
+else
+    PYTHON_BIN="python3"
+fi
+
+exec "${PYTHON_BIN}" "${SCRIPT_DIR}/cli.py" "$@"

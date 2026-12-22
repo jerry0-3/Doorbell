@@ -1,22 +1,31 @@
 {
   "app_log_path": "/var/log/gregac/vbram_log",
+  "control_socket_path": "/run/doorbell/gate-ctl.sock",
   "gate_hold_time_sec": 5.0,
-  "doorbell_feedback_sec": 20.0,
-  "token_ttl_seconds": 300.0,
-  "http_server": {
-    "ip": "10.47.34.126",
-    "port": 6000
+  "doorbell_feedback_sec": 30.0,
+  "central": {
+    "gate_id": "front",
+    "base_url": "http://10.47.34.46:8000",
+    "ws_url": null,
+    "shared_secret": "CHANGE_ME_FROM_ADMIN_PANEL",
+    "request_timeout_sec": 4.0,
+    "reconnect_min_sec": 1.0,
+    "reconnect_max_sec": 15.0,
+    "ping_interval_sec": 20.0
   },
-  "notification": {
-    "broker_url": "http://10.47.34.96:8080",
-    "doorbell_topic": "doorbell_control",
-    "doorbell_priority": 5
-  },
-  "sip": {
-    "default_dial_number": "84",
-    "linphone_log_path": "/home/greg/linph.log",
-    "magic_dtmf_regex": "9#0$",
-    "max_inter_digit_sec": 3.0
+  "media": {
+    "camera_enabled": true,
+    "camera_device": "/dev/video0",
+    "width": 640,
+    "height": 480,
+    "fps": 15,
+    "jpeg_quality": 80,
+    "warmup_frames": 2,
+    "audio_enabled": true,
+    "audio_sample_rate": 48000,
+    "audio_channels": 1,
+    "audio_input_device": "doorbell_aec_source",
+    "audio_output_device": "doorbell_aec_sink"
   },
   "gpio": {
     "chip_path": "/dev/gpiochip1",
@@ -49,7 +58,8 @@
     "confirm": "/home/greg/Brama/pi-pi4.5p.wav",
     "reject": "/home/greg/Brama/tuu700-550p.wav",
     "gate_open": "/home/greg/Brama/BramaOtw.wav",
-    "doorbell": "/home/greg/Brama/pi-pi4.5p.wav"
+    "doorbell": "/home/greg/Brama/pi-pi4.5p.wav",
+    "transfer": "/home/greg/Brama/przelaczam.wav"
   },
   "rfid": {
     "enabled": true,
@@ -72,10 +82,6 @@
       "line": 20,
       "active_low": true
     },
-    "debounce_sec": 2.0,
-    "topic": "mailbox_alerts",
-    "priority": 3,
-    "title": "Skrzynka na listy",
-    "message": "W skrzynce znajduje się nowa korespondencja."
+    "debounce_sec": 2.0
   }
 }

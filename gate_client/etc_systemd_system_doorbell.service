@@ -1,14 +1,18 @@
 [Unit]
-Description=Doorbell and Gate Automation Service
-After=network-online.target
+Description=Doorbell Gate Hardware Agent (Variant B - Centrala + LiveKit WebRTC)
+After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=greg
+Group=greg
+RuntimeDirectory=doorbell
+RuntimeDirectoryMode=0770
 WorkingDirectory=/home/greg/Brama
-ExecStart=/home/greg/Brama/venv/bin/python /home/greg/Brama/doorbell/main.py
 Environment=PYTHONUNBUFFERED=1
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/greg/Brama/venv/bin/python /home/greg/Brama/gate_client/main.py
 Restart=always
 RestartSec=5
 

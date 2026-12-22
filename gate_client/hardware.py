@@ -1,126 +1,105 @@
 """
-Obsługa wejść/wyjść przez libgpiod v2:
-  - Dioda niebieska: mruga w stanie normalnym, miga szybko po dzwonku,
-    świeci ciągle przy odczycie karty RFID i otwarciu bramy.
-  - Dioda zielona + brama + brzęczyk (5s ciągły) przy poprawnej karcie.
-  - Dioda czerwona (5s) + brzęczyk (3 krótkie sygnały) przy odrzuconej karcie.
-  - Opcjonalne piny czujnika i diody skrzynki na listy.
-  - Sekwencyjna kolejka odtwarzania plików WAV w tle (bez kolizji ALSA).
+GPIO I/O control via libgpiod v2 + sequential audio playback worker (PipeWire / PulseAudio / ALSA).
+Gracefully supports non-Linux / mock environments for automated testing.
 """
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import logging
+import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-import gpiod
-from gpiod.line import Bias, Direction, Drive, Value
+try:
+    import gpiod  # type: ignore[import-not-found]
+    from gpiod.line import Bias, Direction, Drive, Value  # type: ignore[import-not-found]
+
+    HAS_GPIOD = True
+except ImportError:
+    gpiod = None  # type: ignore[assignment]
+    Bias = Direction = Drive = Value = None  # type: ignore[assignment]
+    HAS_GPIOD = False
 
 from config import GateAppConfig, GpioInputConfig, GpioOutputConfig, config_manager
 
 logger = logging.getLogger("vbram_log")
 
-# Mapowanie nazw rezystorów podciągających z pliku JSON na stałe libgpiod v2
-_BIAS_MAP: Dict[str, Bias] = {
-    "pull_up": Bias.PULL_UP,
-    "pull_down": Bias.PULL_DOWN,
-    "disabled": Bias.DISABLED,
-}
-
 
 class LedMode(Enum):
-    """Dozwolone tryby pracy niebieskiej diody statusu."""
+    """Operating modes for the blue status LED."""
 
-    # Wolne pulsowanie w czuwaniu (krótki błysk raz na sekundę)
     NORMAL = auto()
-    # Szybkie miganie po wciśnięciu dzwonka (oczekiwanie na reakcję z telefonu)
     DOORBELL_WAITING = auto()
-    # Pełne przejęcie kontroli nad diodą przez zdarzenie (RFID, otwarcie bramy, błąd)
     OVERRIDE = auto()
 
 
 @dataclass
 class _HardwareState:
-    """
-    Centralny kontener na cały stan runtime modułu sprzętowego.
-    Zastępuje rozproszone zmienne globalne i grupuje obiekty synchronizacji.
-    """
-
-    # --- Stan GPIO i sygnalizacji ---
-
-    # Blokada chroniąca dostęp do linii GPIO, trybu diody oraz timera między wątkami
     gpio_lock: threading.Lock = field(default_factory=threading.Lock)
-    # Aktywny uchwyt zarezerwowanych linii w kernelu (None przed init_gpio lub po cleanup_gpio)
-    gpio_request: Optional[gpiod.LineRequest] = None
-    # Bieżący tryb pracy niebieskiej diody statusu
+    gpio_request: Optional[Any] = None
     led_mode: LedMode = LedMode.NORMAL
-    # Aktywny timer przywracający stan spoczynkowy po zakończeniu sygnalizacji (otwarcie/błąd/dzwonek)
     feedback_timer: Optional[threading.Timer] = None
 
-    # --- Stan podsystemu audio ---
-
-    # Kolejka FIFO przechowująca krotki ścieżek WAV do odtworzenia jedna po drugiej
     audio_queue: "queue.Queue[Tuple[str, ...]]" = field(
         default_factory=lambda: queue.Queue(maxsize=10)
     )
-    # Blokada zapobiegająca jednoczesnemu uruchomieniu dwóch wątków audio przy pierwszym wywołaniu
     audio_worker_lock: threading.Lock = field(default_factory=threading.Lock)
-    # Flaga informująca, czy wątek roboczy odtwarzający dźwięki z kolejki już działa
     audio_worker_started: bool = False
 
 
-# Jedyna instancja stanu modułu
 _state = _HardwareState()
 
 
 # =====================================================================
-# Funkcje pomocnicze konfiguracji i cyklu życia GPIO
+# GPIO Lifecycle & Configuration Helpers
 # =====================================================================
 
-def _make_input_settings(pin_cfg: GpioInputConfig) -> gpiod.LineSettings:
-    """Buduje obiekt LineSettings dla wejścia GPIO."""
+def _bias_map() -> Dict[str, Any]:
+    if not HAS_GPIOD:
+        return {}
+    return {
+        "pull_up": Bias.PULL_UP,
+        "pull_down": Bias.PULL_DOWN,
+        "disabled": Bias.DISABLED,
+    }
+
+
+def _make_input_settings(pin_cfg: GpioInputConfig) -> Any:
     return gpiod.LineSettings(
         direction=Direction.INPUT,
-        bias=_BIAS_MAP[pin_cfg.bias],
-        active_low=pin_cfg.active_low
+        bias=_bias_map()[pin_cfg.bias],
+        active_low=pin_cfg.active_low,
     )
 
 
-def _make_output_settings(pin_cfg: GpioOutputConfig, initial_active: bool = False) -> gpiod.LineSettings:
-    """
-    Buduje obiekt LineSettings dla wyjścia GPIO w trybie PUSH_PULL.
-    active_low=True oznacza, że stan aktywny (Value.ACTIVE) wymusza fizyczne LOW (0V),
-    a stan nieaktywny (Value.INACTIVE) wymusza fizyczne HIGH (3.3V).
-    """
+def _make_output_settings(pin_cfg: GpioOutputConfig, initial_active: bool = False) -> Any:
     return gpiod.LineSettings(
         direction=Direction.OUTPUT,
         drive=Drive.PUSH_PULL,
         active_low=pin_cfg.active_low,
-        output_value=Value.ACTIVE if initial_active else Value.INACTIVE
+        output_value=Value.ACTIVE if initial_active else Value.INACTIVE,
     )
 
 
 def _set_line_unlocked(pin_cfg: Optional[GpioOutputConfig], active: bool) -> None:
-    """Ustawia stan pojedynczej linii (wywoływać wyłącznie pod blokadą _state.gpio_lock)."""
     req = _state.gpio_request
     if pin_cfg is None or req is None:
         return
-    req.set_value(pin_cfg.line, Value.ACTIVE if active else Value.INACTIVE)
+    val = (Value.ACTIVE if active else Value.INACTIVE) if HAS_GPIOD else active
+    req.set_value(pin_cfg.line, val)
 
 
 def _cancel_feedback_timer_unlocked() -> None:
-    """Anuluje aktywny timer powrotu do stanu normalnego (wywoływać pod _state.gpio_lock)."""
     if _state.feedback_timer is not None:
         _state.feedback_timer.cancel()
         _state.feedback_timer = None
 
 
 def _schedule_reset_unlocked(delay_sec: float) -> None:
-    """Planuje powrót diod, przekaźnika i brzęczyka do stanu spoczynkowego po delay_sec."""
     _cancel_feedback_timer_unlocked()
     timer = threading.Timer(delay_sec, _reset_after_feedback)
     timer.daemon = True
@@ -129,16 +108,24 @@ def _schedule_reset_unlocked(delay_sec: float) -> None:
 
 
 def _open_gpio_lines_unlocked(cfg: GateAppConfig) -> None:
-    """Rezerwuje skonfigurowane linie w kernelu przez libgpiod v2."""
+    if not HAS_GPIOD:
+        logger.warning("libgpiod is not installed — GPIO operating in dry-run mode.")
+        return
+
     gpio_cfg = cfg.gpio
     mb_cfg = cfg.mailbox
 
-    line_config: Dict[int, gpiod.LineSettings] = {
+    line_config: Dict[int, Any] = {
         gpio_cfg.button.line: _make_input_settings(gpio_cfg.button),
         gpio_cfg.gate.line: _make_output_settings(gpio_cfg.gate, initial_active=False),
     }
 
-    for out_pin in (gpio_cfg.led_red, gpio_cfg.led_blue, gpio_cfg.led_green, gpio_cfg.buzzer):
+    for out_pin in (
+        gpio_cfg.led_red,
+        gpio_cfg.led_blue,
+        gpio_cfg.led_green,
+        gpio_cfg.buzzer,
+    ):
         if out_pin is not None:
             line_config[out_pin.line] = _make_output_settings(out_pin, initial_active=False)
 
@@ -150,15 +137,16 @@ def _open_gpio_lines_unlocked(cfg: GateAppConfig) -> None:
     _state.gpio_request = gpiod.request_lines(
         gpio_cfg.chip_path,
         consumer=gpio_cfg.consumer_name,
-        config=line_config
+        config=line_config,
     )
     logger.info(
-        f"Zainicjalizowano GPIO ({gpio_cfg.chip_path}, linie: {sorted(line_config.keys())})."
+        "Initialized GPIO (%s, lines: %s).",
+        gpio_cfg.chip_path,
+        sorted(line_config.keys()),
     )
 
 
 def _release_gpio_unlocked(cfg: GateAppConfig) -> None:
-    """Gasi wszystkie wyjścia i zwalnia bieżący uchwyt gpiod."""
     req = _state.gpio_request
     if req is None:
         return
@@ -176,31 +164,24 @@ def _release_gpio_unlocked(cfg: GateAppConfig) -> None:
             _set_line_unlocked(cfg.mailbox.led, False)
         req.release()
     except Exception as err:
-        logger.error(f"Błąd podczas zwalniania GPIO: {err}")
+        logger.error("Error releasing GPIO lines: %s", err)
     finally:
         _state.gpio_request = None
 
 
 def init_gpio() -> None:
-    """Inicjalizuje linie GPIO przy starcie aplikacji."""
     with _state.gpio_lock:
         if _state.gpio_request is None:
             _open_gpio_lines_unlocked(config_manager.settings)
 
 
 def cleanup_gpio() -> None:
-    """Anuluje aktywne timery i zwalnia zasoby GPIO przy zamykaniu programu."""
     with _state.gpio_lock:
         _cancel_feedback_timer_unlocked()
         _release_gpio_unlocked(config_manager.settings)
 
 
 def handle_gpio_config_reload(old_cfg: GateAppConfig, new_cfg: GateAppConfig) -> None:
-    """
-    Callback dla HotReloadGateConfigManager.
-    Przeładowuje linie w kernelu, jeśli zmieniły się numery pinów, polaryzacja active_low
-    lub konfiguracja sprzętowa skrzynki na listy.
-    """
     gpio_changed = old_cfg.gpio != new_cfg.gpio
     mailbox_hw_changed = (
         old_cfg.mailbox.enabled != new_cfg.mailbox.enabled
@@ -210,7 +191,7 @@ def handle_gpio_config_reload(old_cfg: GateAppConfig, new_cfg: GateAppConfig) ->
     if not (gpio_changed or mailbox_hw_changed):
         return
 
-    logger.info("Wykryto zmianę konfiguracji GPIO – ponowna inicjalizacja linii...")
+    logger.info("GPIO configuration changed — re-initializing kernel lines...")
     with _state.gpio_lock:
         _cancel_feedback_timer_unlocked()
         _state.led_mode = LedMode.NORMAL
@@ -218,17 +199,16 @@ def handle_gpio_config_reload(old_cfg: GateAppConfig, new_cfg: GateAppConfig) ->
         _open_gpio_lines_unlocked(new_cfg)
 
 
+def get_led_mode_name() -> str:
+    with _state.gpio_lock:
+        return _state.led_mode.name
+
+
 # =====================================================================
-# Sterowanie diodami statusu i brzęczykiem (Dzwonek, RFID, Brama)
+# Status LEDs, Buzzer & Gate Relay Control
 # =====================================================================
 
 def update_status_led(now: float) -> None:
-    """
-    Aktualizuje stan diody niebieskiej w zależności od bieżącego trybu pracy:
-      - NORMAL: mignięcie (150 ms) co 1,5 sekundy,
-      - DOORBELL_WAITING: szybkie miganie 10 Hz (50 ms ON / 50 ms OFF),
-      - OVERRIDE: diodą steruje aktywne zdarzenie (RFID lub otwieranie bramy).
-    """
     with _state.gpio_lock:
         if _state.led_mode is LedMode.OVERRIDE:
             return
@@ -241,7 +221,6 @@ def update_status_led(now: float) -> None:
 
 
 def _beep_pattern(count: int, on_sec: float = 0.15, off_sec: float = 0.15) -> None:
-    """Generuje w tle zadaną liczbę impulsów na brzęczyku."""
     for i in range(count):
         with _state.gpio_lock:
             _set_line_unlocked(config_manager.settings.gpio.buzzer, True)
@@ -252,8 +231,17 @@ def _beep_pattern(count: int, on_sec: float = 0.15, off_sec: float = 0.15) -> No
             time.sleep(off_sec)
 
 
+def trigger_buzzer_beeps(count: int = 2, on_sec: float = 0.15, off_sec: float = 0.15) -> None:
+    if config_manager.settings.gpio.buzzer is None:
+        return
+    threading.Thread(
+        target=_beep_pattern,
+        args=(max(1, count), on_sec, off_sec),
+        daemon=True,
+    ).start()
+
+
 def _reset_after_feedback() -> None:
-    """Gasi wyjścia wynikowe i przywraca diodę niebieską do normalnego czuwania."""
     gpio_cfg = config_manager.settings.gpio
     with _state.gpio_lock:
         _set_line_unlocked(gpio_cfg.gate, False)
@@ -266,12 +254,6 @@ def _reset_after_feedback() -> None:
 
 
 def signal_doorbell_pressed() -> None:
-    """
-    Sygnalizacja po wciśnięciu przycisku dzwonka i udanym wysłaniu powiadomienia:
-      - Dioda niebieska przechodzi w szybkie miganie przez czas doorbell_feedback_sec,
-      - Brzęczyk wydaje krótki sygnał potwierdzenia,
-      - Głośnik odtwarza dźwięk dzwonka.
-    """
     cfg = config_manager.settings
     with _state.gpio_lock:
         _set_line_unlocked(cfg.gpio.led_red, False)
@@ -279,21 +261,13 @@ def signal_doorbell_pressed() -> None:
         _schedule_reset_unlocked(cfg.doorbell_feedback_sec)
 
     if cfg.gpio.buzzer is not None:
-        threading.Thread(
-            target=_beep_pattern,
-            args=(1, 0.25, 0.0),
-            daemon=True
-        ).start()
+        trigger_buzzer_beeps(count=1, on_sec=0.25, off_sec=0.0)
 
     doorbell_wav = cfg.sounds.doorbell or cfg.sounds.confirm
     play_audio_sequence(cfg.sounds.silence, doorbell_wav)
 
 
 def signal_doorbell_failed() -> None:
-    """
-    Sygnalizacja błędu, gdy nie udało się wysłać powiadomienia do brokera:
-      - Czerwona dioda zapala się na 2 sekundy + 2 krótkie sygnały brzęczyka + dźwięk odrzucenia.
-    """
     cfg = config_manager.settings
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
@@ -302,17 +276,12 @@ def signal_doorbell_failed() -> None:
         _schedule_reset_unlocked(2.0)
 
     if cfg.gpio.buzzer is not None:
-        threading.Thread(
-            target=_beep_pattern,
-            args=(2, 0.12, 0.12),
-            daemon=True
-        ).start()
+        trigger_buzzer_beeps(count=2, on_sec=0.12, off_sec=0.12)
 
     play_audio_sequence(cfg.sounds.silence, cfg.sounds.reject)
 
 
 def cancel_doorbell_waiting() -> None:
-    """Przerywa szybkie miganie po odrzuceniu powiadomienia z telefonu."""
     with _state.gpio_lock:
         if _state.led_mode is LedMode.DOORBELL_WAITING:
             _cancel_feedback_timer_unlocked()
@@ -320,7 +289,6 @@ def cancel_doorbell_waiting() -> None:
 
 
 def set_rfid_waiting_state() -> None:
-    """Zapala ciągle diodę niebieską podczas oczekiwania na odpowiedź serwera RFID."""
     gpio_cfg = config_manager.settings.gpio
     with _state.gpio_lock:
         _cancel_feedback_timer_unlocked()
@@ -330,21 +298,22 @@ def set_rfid_waiting_state() -> None:
         _set_line_unlocked(gpio_cfg.led_green, False)
 
 
-def open_gate() -> None:
-    """Otwiera bramę (z aplikacji/DTMF), odtwarza komunikaty i planuje powrót do stanu normalnego."""
+def open_gate(duration_override: Optional[float] = None, play_sound: bool = True) -> None:
+    """Energizes the gate lock relay, plays confirmation WAVs, and resets after hold time."""
     cfg = config_manager.settings
+    hold_sec = duration_override if duration_override and duration_override > 0 else cfg.gate_hold_time_sec
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
         _set_line_unlocked(cfg.gpio.gate, True)
         _set_line_unlocked(cfg.gpio.led_green, True)
         _set_line_unlocked(cfg.gpio.led_blue, True)
-        _schedule_reset_unlocked(cfg.gate_hold_time_sec)
+        _schedule_reset_unlocked(hold_sec)
 
-    play_audio_sequence(cfg.sounds.silence, cfg.sounds.confirm, cfg.sounds.gate_open)
+    if play_sound:
+        play_audio_sequence(cfg.sounds.silence, cfg.sounds.confirm, cfg.sounds.gate_open)
 
 
 def signal_rfid_accepted() -> None:
-    """Poprawna karta RFID: niebieska + zielona, przekaźnik bramy i ciągły brzęczyk na 5s."""
     cfg = config_manager.settings
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
@@ -358,7 +327,6 @@ def signal_rfid_accepted() -> None:
 
 
 def signal_rfid_rejected() -> None:
-    """Nieprawidłowa karta RFID: niebieska + czerwona przez 5s oraz 3 krótkie sygnały brzęczyka."""
     cfg = config_manager.settings
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
@@ -367,35 +335,54 @@ def signal_rfid_rejected() -> None:
         _schedule_reset_unlocked(cfg.gate_hold_time_sec)
 
     if cfg.gpio.buzzer is not None:
-        threading.Thread(
-            target=_beep_pattern,
-            args=(3, 0.15, 0.15),
-            daemon=True
-        ).start()
+        trigger_buzzer_beeps(count=3, on_sec=0.15, off_sec=0.15)
 
     play_audio_sequence(cfg.sounds.silence, cfg.sounds.reject)
 
 
+def set_diagnostic_led_pattern(mode: str, duration_sec: float = 3.0) -> None:
+    """Diagnostic helper for `gate-ctl test leds`."""
+    cfg = config_manager.settings
+    with _state.gpio_lock:
+        _cancel_feedback_timer_unlocked()
+        if mode == "waiting":
+            _state.led_mode = LedMode.DOORBELL_WAITING
+            _schedule_reset_unlocked(duration_sec)
+        elif mode == "rfid-ok":
+            _state.led_mode = LedMode.OVERRIDE
+            _set_line_unlocked(cfg.gpio.led_blue, True)
+            _set_line_unlocked(cfg.gpio.led_green, True)
+            _set_line_unlocked(cfg.gpio.led_red, False)
+            _schedule_reset_unlocked(duration_sec)
+        elif mode == "rfid-fail":
+            _state.led_mode = LedMode.OVERRIDE
+            _set_line_unlocked(cfg.gpio.led_blue, True)
+            _set_line_unlocked(cfg.gpio.led_red, True)
+            _set_line_unlocked(cfg.gpio.led_green, False)
+            _schedule_reset_unlocked(duration_sec)
+        else:
+            _reset_after_feedback()
+
+
 # =====================================================================
-# Odczyt wejść i obsługa skrzynki na listy
+# Inputs & Mailbox
 # =====================================================================
 
 def read_button_state() -> str:
-    """Zwraca '1' gdy przycisk dzwonka jest wciśnięty, '0' gdy zwolniony."""
     with _state.gpio_lock:
         req = _state.gpio_request
         if req is None:
             return "0"
         try:
             val = req.get_value(config_manager.settings.gpio.button.line)
-            return "1" if val == Value.ACTIVE else "0"
+            active_val = Value.ACTIVE if HAS_GPIOD else True
+            return "1" if val == active_val else "0"
         except Exception as err:
-            logger.error(f"Błąd odczytu przycisku dzwonka: {err}")
+            logger.error("Error reading doorbell button GPIO: %s", err)
             return "0"
 
 
 def read_mailbox_sensor() -> bool:
-    """Zwraca True, gdy czujnik skrzynki wykrywa obecność listów."""
     mb_cfg = config_manager.settings.mailbox
     if not mb_cfg.enabled:
         return False
@@ -405,14 +392,14 @@ def read_mailbox_sensor() -> bool:
             return False
         try:
             val = req.get_value(mb_cfg.sensor.line)
-            return val == Value.ACTIVE
+            active_val = Value.ACTIVE if HAS_GPIOD else True
+            return bool(val == active_val)
         except Exception as err:
-            logger.error(f"Błąd odczytu czujnika skrzynki: {err}")
+            logger.error("Error reading mailbox sensor GPIO: %s", err)
             return False
 
 
 def set_mailbox_led(has_mail: bool) -> None:
-    """Steruje diodą powiadomienia o listach w skrzynce."""
     mb_cfg = config_manager.settings.mailbox
     if not mb_cfg.enabled:
         return
@@ -421,35 +408,77 @@ def set_mailbox_led(has_mail: bool) -> None:
 
 
 # =====================================================================
-# Sekwencyjna kolejka odtwarzania audio (ALSA / aplay)
+# Sequential Audio Playback Queue (PipeWire / PulseAudio / ALSA)
 # =====================================================================
 
+def resolve_audio_player_command(sound_file: str) -> List[str]:
+    """
+    Prefers PipeWire (`pw-play`) or PulseAudio (`paplay`) so local WAV prompts mix cleanly
+    with active WebRTC audio streams without locking the underlying ALSA device;
+    falls back to `aplay -q` on pure ALSA systems.
+    """
+    sink = config_manager.settings.media.audio_output_device
+    pw_play = shutil.which("pw-play")
+    if pw_play:
+        cmd = [pw_play]
+        if sink:
+            cmd.extend(["--target", sink])
+        cmd.append(sound_file)
+        return cmd
+
+    paplay = shutil.which("paplay")
+    if paplay:
+        cmd = [paplay]
+        if sink:
+            cmd.extend(["--device", sink])
+        cmd.append(sound_file)
+        return cmd
+
+    aplay = shutil.which("aplay") or "/usr/bin/aplay"
+    return [aplay, "-q", sound_file]
+
+
 def _audio_worker() -> None:
-    """Wątek w tle odtwarzający kolejne sekwencje WAV ściśle sekwencyjnie."""
     while True:
         sound_files = _state.audio_queue.get()
         try:
             for sound_file in sound_files:
+                if not os.path.isfile(sound_file):
+                    logger.warning("Audio file does not exist, skipping: '%s'", sound_file)
+                    continue
+                cmd = resolve_audio_player_command(sound_file)
                 result = subprocess.run(
-                    ["/usr/bin/aplay", "-q", sound_file],
+                    cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=True,
-                    check=False
+                    check=False,
                 )
+                if result.returncode != 0 and cmd[0].endswith(("pw-play", "paplay")):
+                    # Jeśli wirtualny sink AEC nie jest aktywny, ponawiamy na domyślnym wyjściu
+                    fallback = [cmd[0], sound_file]
+                    result = subprocess.run(
+                        fallback,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        check=False,
+                    )
                 if result.returncode != 0:
                     err_msg = (result.stderr or "").strip()
                     logger.warning(
-                        f"Błąd aplay (kod {result.returncode}) dla '{sound_file}': {err_msg}"
+                        "Audio player error (code %s) for '%s': %s",
+                        result.returncode,
+                        sound_file,
+                        err_msg,
                     )
         except Exception as err:
-            logger.error(f"Błąd wątku odtwarzania audio: {err}")
+            logger.error("Error in audio worker thread: %s", err)
         finally:
             _state.audio_queue.task_done()
 
 
 def _ensure_audio_worker() -> None:
-    """Uruchamia wątek odtwarzania audio przy pierwszym użyciu."""
     if _state.audio_worker_started:
         return
     with _state.audio_worker_lock:
@@ -457,13 +486,12 @@ def _ensure_audio_worker() -> None:
             threading.Thread(
                 target=_audio_worker,
                 name="AudioWorkerThread",
-                daemon=True
+                daemon=True,
             ).start()
             _state.audio_worker_started = True
 
 
 def play_audio_sequence(*sound_files: str) -> None:
-    """Kolejkuje sekwencję plików WAV do odtworzenia w tle bez kolizji w ALSA."""
     files = tuple(f for f in sound_files if f)
     if not files:
         return
@@ -471,9 +499,26 @@ def play_audio_sequence(*sound_files: str) -> None:
     try:
         _state.audio_queue.put_nowait(files)
     except queue.Full:
-        logger.warning("Kolejka audio jest pełna – pominięto odtworzenie sekwencji.")
+        logger.warning("Audio playback queue is full — skipped sequence.")
 
 
-def play_audio(sound_file: str) -> None:
-    """Zachowuje kompatybilność wsteczną dla pojedynczych wywołań."""
-    play_audio_sequence(sound_file)
+def play_named_sound(sound_key: str) -> bool:
+    """Plays a configured sound by logical name (`confirm`, `reject`, `gate_open`, `doorbell`, `transfer`)."""
+    sounds = config_manager.settings.sounds
+    mapping: Dict[str, Optional[str]] = {
+        "confirm": sounds.confirm,
+        "reject": sounds.reject,
+        "gate_open": sounds.gate_open,
+        "doorbell": sounds.doorbell or sounds.confirm,
+        "transfer": (
+            sounds.transfer
+            if (sounds.transfer and os.path.isfile(sounds.transfer))
+            else sounds.confirm
+        ),
+    }
+    chosen = mapping.get(sound_key)
+    if not chosen:
+        logger.warning("Unknown sound_key requested: '%s'", sound_key)
+        return False
+    play_audio_sequence(sounds.silence, chosen)
+    return True
