@@ -4,6 +4,7 @@ Publishes USB camera video + 48kHz AEC microphone audio and plays incoming speak
 """
 
 import asyncio
+from dataclasses import dataclass
 import logging
 import os
 import shutil
@@ -13,29 +14,25 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple, Union
 
+import cv2
+import numpy as np
+import sounddevice as sd
+
 from config import config_manager
 
 logger = logging.getLogger("vbram_log")
 
 try:
-    import cv2  # type: ignore[import-not-found]
-except ImportError:
-    cv2 = None  # type: ignore[assignment]
-
-try:
-    import numpy as np  # type: ignore[import-not-found]
-except ImportError:
-    np = None  # type: ignore[assignment]
-
-try:
-    import sounddevice as sd  # type: ignore[import-not-found]
-except ImportError:
-    sd = None  # type: ignore[assignment]
-
-try:
     from livekit import rtc  # type: ignore[import-not-found]
 except ImportError:
     rtc = None  # type: ignore[assignment]
+
+
+@dataclass
+class _EmptyRoomTracker:
+    """Mutable timestamp holder tracking when a LiveKit room became empty (avoids `nonlocal`)."""
+
+    since: Optional[float] = None
 
 
 def _resolve_camera_index_or_path(camera_device: str) -> Union[int, str]:
@@ -48,7 +45,7 @@ def _resolve_camera_index_or_path(camera_device: str) -> Union[int, str]:
 
 def _resolve_sounddevice(name_or_none: Optional[str], kind: str) -> Optional[Union[int, str]]:
     """Finds a matching PipeWire/PortAudio device index by substring, or returns None for system default."""
-    if not name_or_none or sd is None:
+    if not name_or_none:
         return None
     try:
         devices = sd.query_devices()
@@ -136,7 +133,7 @@ class GateMediaBridge:
             return None
 
         # Jeśli trwa rozmowa WebRTC, bierzemy ostatnią klatkę z bufora pamięci bez otwierania /dev/video0 drugi raz
-        if cv2 is not None and self._latest_bgr_frame is not None:
+        if self._latest_bgr_frame is not None:
             ok, buf = cv2.imencode(
                 ".jpg",
                 self._latest_bgr_frame,
@@ -146,10 +143,9 @@ class GateMediaBridge:
                 return bytes(buf)
 
         with self._camera_lock:
-            if cv2 is not None:
-                jpeg = self._capture_via_opencv(media_cfg)
-                if jpeg:
-                    return jpeg
+            jpeg = self._capture_via_opencv(media_cfg)
+            if jpeg:
+                return jpeg
 
             return self._capture_via_ffmpeg(media_cfg)
 
@@ -288,6 +284,8 @@ class GateMediaBridge:
 
     async def _stop_current_session(self, expected_call_id: Optional[str]) -> None:
         """Cancels the active LiveKit session task if it matches `expected_call_id` (or unconditionally)."""
+        stop_ev: Optional[asyncio.Event] = None
+        task: Optional[asyncio.Task[None]] = None
         with self._lock:
             if (
                 expected_call_id is not None
@@ -325,13 +323,18 @@ class GateMediaBridge:
         stop_event: asyncio.Event,
     ) -> None:
         """Connects to LiveKit, publishes camera/mic tracks, subscribes to remote audio, and cleans up."""
+        if rtc is None:
+            logger.error("Python 'livekit' SDK is not installed — cannot run WebRTC session.")
+            return
+
         media_cfg = config_manager.settings.media
         room = rtc.Room()
         subtasks: list[asyncio.Task[Any]] = []
+        empty_tracker = _EmptyRoomTracker(since=time.monotonic())
 
         @room.on("track_subscribed")
         def _on_track_subscribed(track: Any, _publication: Any, _participant: Any) -> None:
-            if track.kind == rtc.TrackKind.KIND_AUDIO and media_cfg.audio_enabled:
+            if rtc is not None and track.kind == rtc.TrackKind.KIND_AUDIO and media_cfg.audio_enabled:
                 t = asyncio.create_task(
                     self._play_remote_audio_track(track, stop_event),
                     name="RemoteAudioOut",
@@ -342,15 +345,70 @@ class GateMediaBridge:
         def _on_disconnected(*_args: Any) -> None:
             stop_event.set()
 
+        @room.on("participant_connected")
+        def _on_participant_connected(*_args: Any) -> None:
+            empty_tracker.since = None
+
+        @room.on("participant_disconnected")
+        def _on_participant_disconnected(*_args: Any) -> None:
+            if len(getattr(room, "remote_participants", {})) == 0:
+                empty_tracker.since = time.monotonic()
+
+        async def _session_guard() -> None:
+            """Auto-leaves LiveKit if the room stays empty or exceeds max_call_duration_sec."""
+            started = time.monotonic()
+            empty_timeout = max(5.0, float(media_cfg.empty_room_timeout_sec))
+            max_dur = max(30.0, float(media_cfg.max_call_duration_sec))
+            while not stop_event.is_set():
+                await asyncio.sleep(1.0)
+                now = time.monotonic()
+                if (now - started) >= max_dur:
+                    logger.warning(
+                        "Max call duration (%.0fs) reached for room '%s' — auto-leaving.",
+                        max_dur,
+                        room_name,
+                    )
+                    stop_event.set()
+                    return
+                if len(getattr(room, "remote_participants", {})) > 0:
+                    empty_tracker.since = None
+                else:
+                    if empty_tracker.since is None:
+                        empty_tracker.since = now
+                    if (now - empty_tracker.since) >= empty_timeout and call_id != "diag_cli":
+                        logger.warning(
+                            "No remote participant in room '%s' for %.0fs — auto-leaving.",
+                            room_name,
+                            empty_timeout,
+                        )
+                        stop_event.set()
+                        return
+
         try:
             logger.info("Connecting gate media bridge to LiveKit room '%s'...", room_name)
             await room.connect(livekit_url, livekit_token)
             logger.info("Connected to LiveKit room '%s' (call_id=%s).", room_name, call_id)
 
-            if media_cfg.camera_enabled and cv2 is not None and np is not None:
+            if len(getattr(room, "remote_participants", {})) > 0:
+                empty_tracker.since = None
+            else:
+                empty_tracker.since = time.monotonic()
+
+            subtasks.append(asyncio.create_task(_session_guard(), name="LiveKitSessionGuard"))
+
+            if media_cfg.camera_enabled:
                 video_source = rtc.VideoSource(media_cfg.width, media_cfg.height)
                 video_track = rtc.LocalVideoTrack.create_video_track("gate_camera", video_source)
-                opts = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA)
+                publish_kwargs: Dict[str, Any] = {
+                    "source": rtc.TrackSource.SOURCE_CAMERA,
+                    "simulcast": False,
+                }
+                if hasattr(rtc, "VideoEncoding"):
+                    publish_kwargs["video_encoding"] = rtc.VideoEncoding(
+                        max_bitrate=int(media_cfg.max_video_bitrate_bps),
+                        max_framerate=float(media_cfg.fps),
+                    )
+                opts = rtc.TrackPublishOptions(**publish_kwargs)
                 await room.local_participant.publish_track(video_track, opts)
                 subtasks.append(
                     asyncio.create_task(
@@ -359,7 +417,7 @@ class GateMediaBridge:
                     )
                 )
 
-            if media_cfg.audio_enabled and sd is not None and np is not None:
+            if media_cfg.audio_enabled:
                 audio_source = rtc.AudioSource(
                     media_cfg.audio_sample_rate, media_cfg.audio_channels
                 )
@@ -384,17 +442,25 @@ class GateMediaBridge:
             if subtasks:
                 await asyncio.gather(*subtasks, return_exceptions=True)
             try:
-                await room.disconnect()
+                await asyncio.wait_for(room.disconnect(), timeout=3.0)
             except Exception:
                 pass
             self._latest_bgr_frame = None
             logger.info("Disconnected gate media bridge from room '%s'.", room_name)
 
     async def _pump_usb_camera(self, video_source: Any, stop_event: asyncio.Event) -> None:
-        """Continuously reads V4L2 frames via OpenCV and pushes RGBA buffers into LiveKit VideoSource."""
+        """Continuously reads V4L2 frames via OpenCV and pushes I420/RGBA buffers into LiveKit VideoSource."""
+        if rtc is None:
+            return
         media_cfg = config_manager.settings.media
         dev = _resolve_camera_index_or_path(media_cfg.camera_device)
         frame_interval = 1.0 / float(max(5, media_cfg.fps))
+
+        if hasattr(cv2, "setNumThreads"):
+            try:
+                cv2.setNumThreads(1)
+            except Exception:
+                pass
 
         def _open_cam() -> Any:
             backend = getattr(cv2, "CAP_V4L2", 0) if os.name != "nt" else 0
@@ -410,6 +476,8 @@ class GateMediaBridge:
             cap.release()
             return
 
+        use_i420 = hasattr(cv2, "COLOR_BGR2YUV_I420") and hasattr(rtc.VideoBufferType, "I420")
+
         try:
             while not stop_event.is_set():
                 t0 = time.monotonic()
@@ -419,9 +487,13 @@ class GateMediaBridge:
                     continue
 
                 self._latest_bgr_frame = bgr
-                rgba = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA)
-                h, w = rgba.shape[:2]
-                lk_frame = rtc.VideoFrame(w, h, rtc.VideoBufferType.RGBA, rgba.tobytes())
+                h, w = bgr.shape[:2]
+                if use_i420 and (w % 2 == 0) and (h % 2 == 0):
+                    yuv = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
+                    lk_frame = rtc.VideoFrame(w, h, rtc.VideoBufferType.I420, yuv.tobytes())
+                else:
+                    rgba = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA)
+                    lk_frame = rtc.VideoFrame(w, h, rtc.VideoBufferType.RGBA, rgba.tobytes())
                 video_source.capture_frame(lk_frame)
                 with self._lock:
                     self._published_frames += 1
@@ -434,6 +506,8 @@ class GateMediaBridge:
 
     async def _pump_microphone(self, audio_source: Any, stop_event: asyncio.Event) -> None:
         """Captures 20 ms int16 PCM chunks from the AEC/microphone input and publishes to LiveKit."""
+        if rtc is None:
+            return
         media_cfg = config_manager.settings.media
         sr = media_cfg.audio_sample_rate
         ch = media_cfg.audio_channels
@@ -465,20 +539,21 @@ class GateMediaBridge:
                     pcm_bytes = await asyncio.wait_for(q.get(), timeout=0.25)
                 except asyncio.TimeoutError:
                     continue
-                a_frame = rtc.AudioFrame(
-                    data=pcm_bytes,
-                    sample_rate=sr,
-                    num_channels=ch,
-                    samples_per_channel=samples_per_chunk,
-                )
-                await audio_source.capture_frame(a_frame)
+                else:
+                    a_frame = rtc.AudioFrame(
+                        data=pcm_bytes,
+                        sample_rate=sr,
+                        num_channels=ch,
+                        samples_per_channel=samples_per_chunk,
+                    )
+                    await audio_source.capture_frame(a_frame)
         finally:
             stream.stop()
             stream.close()
 
     async def _play_remote_audio_track(self, track: Any, stop_event: asyncio.Event) -> None:
         """Receives decoded PCM frames from a remote mobile participant and writes them to the speaker."""
-        if sd is None:
+        if rtc is None:
             return
         media_cfg = config_manager.settings.media
         sr = media_cfg.audio_sample_rate
@@ -514,28 +589,27 @@ class GateMediaBridge:
         sr = media_cfg.audio_sample_rate
         ch = media_cfg.audio_channels
 
-        if sd is not None and np is not None:
-            try:
-                in_dev = _resolve_sounddevice(media_cfg.audio_input_device, "input")
-                out_dev = _resolve_sounddevice(media_cfg.audio_output_device, "output")
-                frames = int(sr * max(1.0, seconds))
-                recording = sd.rec(
-                    frames, samplerate=sr, channels=ch, dtype="int16", device=in_dev
-                )
-                sd.wait()
-                peak = int(np.max(np.abs(recording))) if recording.size else 0
-                sd.play(recording, samplerate=sr, device=out_dev)
-                sd.wait()
-                return True, f"Recorded & played {seconds:.1f}s @ {sr}Hz (peak PCM16 amplitude={peak})"
-            except Exception as err:
-                return False, f"sounddevice loopback error: {err}"
+        try:
+            in_dev = _resolve_sounddevice(media_cfg.audio_input_device, "input")
+            out_dev = _resolve_sounddevice(media_cfg.audio_output_device, "output")
+            frames = int(sr * max(1.0, seconds))
+            recording = sd.rec(
+                frames, samplerate=sr, channels=ch, dtype="int16", device=in_dev
+            )
+            sd.wait()
+            peak = int(np.max(np.abs(recording))) if recording.size else 0
+            sd.play(recording, samplerate=sr, device=out_dev)
+            sd.wait()
+            return True, f"Recorded & played {seconds:.1f}s @ {sr}Hz (peak PCM16 amplitude={peak})"
+        except Exception as sd_err:
+            logger.warning("sounddevice loopback failed (%s) — trying CLI fallback.", sd_err)
 
-        # Fallback przez narzędzia CLI PipeWire / ALSA (pw-record/arecord -> pw-play/aplay)
+        # Fallback przez narzędzia CLI PipeWire / ALSA (arecord -> pw-play/aplay)
         arecord = shutil.which("arecord")
         aplay = shutil.which("pw-play") or shutil.which("aplay")
         if arecord and aplay:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp_path = tmp.name
+            fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
             try:
                 rec_res = subprocess.run(
                     [arecord, "-q", "-d", str(max(1, int(seconds))), "-f", "S16_LE", "-r", "16000", tmp_path],
@@ -555,7 +629,7 @@ class GateMediaBridge:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
 
-        return False, "Neither sounddevice nor arecord/aplay is available"
+        return False, "Audio loopback failed via sounddevice and arecord/aplay is unavailable"
 
 
 media_bridge = GateMediaBridge()

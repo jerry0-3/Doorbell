@@ -65,8 +65,11 @@ class MediaConfig(BaseModel):
     width: int = Field(default=640, ge=160, le=1920)
     height: int = Field(default=480, ge=120, le=1080)
     fps: int = Field(default=15, ge=5, le=60)
+    max_video_bitrate_bps: int = Field(default=450_000, ge=100_000, le=4_000_000)
     jpeg_quality: int = Field(default=80, ge=30, le=98)
     warmup_frames: int = Field(default=2, ge=0, le=10)
+    empty_room_timeout_sec: float = Field(default=30.0, ge=5.0, le=300.0)
+    max_call_duration_sec: float = Field(default=600.0, ge=30.0, le=3600.0)
 
     audio_enabled: bool = True
     audio_sample_rate: int = Field(default=48000, ge=8000, le=48000)

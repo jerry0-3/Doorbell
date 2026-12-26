@@ -355,3 +355,102 @@ def test_serial_buttons_classification_dispatch_and_rfid_passthrough():
             mock_rfid_ok.assert_called_once()
     finally:
         hardware.config_manager.settings.serial_buttons = orig_sb
+
+
+def test_media_bridge_disables_simulcast_and_auto_leaves_empty_room() -> None:
+    import asyncio
+    import types
+    import media_bridge as mb_mod
+
+    published_opts = []
+    disconnected = {"flag": False}
+
+    class _FakeLocalParticipant:
+        async def publish_track(self, _track, opts):
+            published_opts.append(opts)
+
+    class _FakeRoom:
+        def __init__(self):
+            self.remote_participants = {}
+            self.local_participant = _FakeLocalParticipant()
+
+        def on(self, _event_name):
+            def _dec(fn):
+                return fn
+
+            return _dec
+
+        async def connect(self, _url, _token):
+            return None
+
+        async def disconnect(self):
+            disconnected["flag"] = True
+
+    class _FakeTrackPublishOptions:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeVideoEncoding:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_rtc = types.SimpleNamespace(
+        Room=_FakeRoom,
+        VideoSource=lambda w, h: ("vs", w, h),
+        LocalVideoTrack=types.SimpleNamespace(create_video_track=lambda name, src: (name, src)),
+        TrackSource=types.SimpleNamespace(SOURCE_CAMERA="cam", SOURCE_MICROPHONE="mic"),
+        TrackPublishOptions=_FakeTrackPublishOptions,
+        VideoEncoding=_FakeVideoEncoding,
+        TrackKind=types.SimpleNamespace(KIND_AUDIO="audio"),
+    )
+
+    bridge = mb_mod.GateMediaBridge()
+    orig_media = mb_mod.config_manager.settings.media
+    mb_mod.config_manager.settings.media = orig_media.model_copy(
+        update={
+            "camera_enabled": True,
+            "audio_enabled": False,
+            "empty_room_timeout_sec": 5.0,
+            "max_call_duration_sec": 60.0,
+        }
+    )
+
+    # Przyspieszamy test nadpisując asyncio.sleep w module tylko dla pętli strażnika
+    orig_sleep = asyncio.sleep
+    async def _fast_sleep(_sec):
+        await orig_sleep(0.01)
+
+    orig_monotonic = mb_mod.time.monotonic
+    fake_clock = {"t": 100.0}
+    def _advancing_monotonic():
+        fake_clock["t"] += 2.0
+        return fake_clock["t"]
+
+    async def _fake_pump(_vs, ev):
+        await ev.wait()
+
+    try:
+        with (
+            patch.object(mb_mod, "rtc", fake_rtc),
+            patch.object(mb_mod, "cv2", object()),
+            patch.object(mb_mod, "np", object()),
+            patch.object(bridge, "_pump_usb_camera", side_effect=_fake_pump),
+            patch.object(mb_mod.asyncio, "sleep", side_effect=_fast_sleep),
+            patch.object(mb_mod.time, "monotonic", side_effect=_advancing_monotonic),
+        ):
+            asyncio.run(
+                bridge._run_livekit_session(
+                    call_id="c-empty-guard",
+                    livekit_url="ws://127.0.0.1:7880",
+                    livekit_token="tok",
+                    room_name="call_front_test",
+                    stop_event=asyncio.Event(),
+                )
+            )
+    finally:
+        mb_mod.config_manager.settings.media = orig_media
+
+    assert disconnected["flag"] is True
+    assert len(published_opts) == 1
+    assert published_opts[0].kwargs["simulcast"] is False
+    assert published_opts[0].kwargs["video_encoding"].kwargs["max_bitrate"] == 450_000
