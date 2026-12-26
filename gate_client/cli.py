@@ -34,6 +34,7 @@ from rfid_reader import extract_tag_from_frame  # noqa: E402
 
 
 def _print_check(label: str, status: str, detail: str) -> None:
+    """Formats and prints a single aligned check line in `gate-ctl doctor` output."""
     tag = {"OK": "[ OK ]", "WARN": "[WARN]", "FAIL": "[FAIL]"}.get(status, f"[{status}]")
     print(f"  {tag} {label:<28} {detail}")
 
@@ -147,6 +148,7 @@ def _execute_action(
     socket_path: Optional[str],
     init_hw_in_standalone: bool = False,
 ) -> Dict[str, Any]:
+    """Routes a diagnostic action through the live daemon socket, falling back to standalone mode."""
     if not standalone:
         resp = send_control_request(req, endpoint=socket_path)
         if resp is not None:
@@ -167,6 +169,7 @@ def _execute_action(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Constructs the `gate-ctl` CLI argument parser with all `doctor`, `status`, and `test` subcommands."""
     parser = argparse.ArgumentParser(
         prog="gate-ctl",
         description="Remote SSH testing & diagnostic tool for Doorbell gate_client.",
@@ -255,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Parses CLI arguments, executes the selected diagnostic command, and returns an exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
 

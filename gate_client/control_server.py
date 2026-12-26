@@ -62,6 +62,7 @@ class LocalControlServer:
         self.bound_endpoint: str = self._endpoint
 
     def start_background(self) -> bool:
+        """Binds the local Unix or loopback TCP socket and starts the listener thread."""
         kind, addr = parse_control_endpoint(self._endpoint)
         if kind == "unix" and not hasattr(socket, "AF_UNIX"):
             logger.info("AF_UNIX not supported on this OS — skipping Unix control socket.")
@@ -102,6 +103,7 @@ class LocalControlServer:
             return False
 
     def stop(self) -> None:
+        """Stops the IPC accept loop, closes the socket, and unlinks any Unix socket file."""
         self._stop_event.set()
         if self._server_sock is not None:
             try:
@@ -120,6 +122,7 @@ class LocalControlServer:
                 pass
 
     def _accept_loop(self) -> None:
+        """Accepts incoming `gate-ctl` client connections and spawns handler threads."""
         assert self._server_sock is not None
         while not self._stop_event.is_set():
             try:
@@ -133,6 +136,7 @@ class LocalControlServer:
             ).start()
 
     def _handle_conn(self, conn: socket.socket) -> None:
+        """Reads a single newline-delimited JSON request, dispatches it, and writes the JSON reply."""
         with conn:
             conn.settimeout(30.0)
             try:
@@ -155,6 +159,7 @@ class LocalControlServer:
                 pass
 
     def dispatch_action(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Executes a diagnostic or hardware test action (`status`, `unlock`, `leds`, `snapshot`, etc.)."""
         action = req.get("action")
 
         if action == "status":

@@ -1,5 +1,5 @@
 [Unit]
-Description=Doorbell Gate Hardware Agent (Variant B - Centrala + LiveKit WebRTC)
+Description=Doorbell Gate Hardware Agent (GPIO, LiveKit WebRTC, UART RFID & Intercom)
 After=network-online.target sound.target
 Wants=network-online.target
 

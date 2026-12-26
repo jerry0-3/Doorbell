@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Main entry point for the overhauled Doorbell gate agent (`gate_client`).
+Main entry point for the Doorbell gate hardware agent (`gate_client`).
 Starts:
   1. Persistent WebSocket control connection to DoorbellCentral (`central_client`).
   2. Local Unix Domain Socket server (`control_server`) for SSH self-tests via `gate-ctl`.
-  3. UART RFID card reader (`rfid_reader` -> encrypted TCP to `auth_server`).
-  4. Optional mailbox sensor monitor (`mailbox_monitor` -> reports to Centrala).
+  3. Shared UART reader (`rfid_reader`) handling multi-button intercom codes and RFID cards.
+  4. Optional mailbox sensor monitor (`mailbox_monitor` -> reports to DoorbellCentral).
   5. Physical doorbell button & status LED loop (`doorbell_loop`).
 """
 
@@ -53,6 +53,7 @@ _control_srv: LocalControlServer | None = None
 
 
 def is_already_running(script_name: str) -> bool:
+    """Checks running OS processes to ensure only one instance of `gate_client` runs at a time."""
     current_pid = os.getpid()
     for proc in psutil.process_iter(["name", "cmdline", "pid"]):
         try:
@@ -65,6 +66,7 @@ def is_already_running(script_name: str) -> bool:
 
 
 def cleanup() -> None:
+    """Gracefully shuts down IPC sockets, WebSocket client, LiveKit media, and GPIO lines."""
     logger.info("Shutting down gate_client — releasing media, sockets, and GPIO...")
     if _control_srv is not None:
         _control_srv.stop()
@@ -75,10 +77,12 @@ def cleanup() -> None:
 
 
 def signal_handler(_signum, _frame) -> None:
+    """Translates SIGINT/SIGTERM into a clean exit so `atexit` cleanup hooks run."""
     sys.exit(0)
 
 
 def main() -> None:
+    """Initializes hardware and launches all background controller threads."""
     global _control_srv
 
     if is_already_running(os.path.basename(__file__)):

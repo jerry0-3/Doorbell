@@ -39,6 +39,7 @@ except ImportError:
 
 
 def _resolve_camera_index_or_path(camera_device: str) -> Union[int, str]:
+    """Converts numeric camera identifiers to integer indices while preserving `/dev/video*` paths."""
     stripped = camera_device.strip()
     if stripped.isdigit():
         return int(stripped)
@@ -84,6 +85,7 @@ class GateMediaBridge:
         self._session_task: Optional[asyncio.Task[None]] = None
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        """Lazily starts the dedicated background asyncio loop hosting LiveKit RTC tasks."""
         with self._lock:
             if self._loop is not None and self._loop.is_running():
                 return self._loop
@@ -106,9 +108,11 @@ class GateMediaBridge:
             return self._loop
 
     def set_mic_muted(self, muted: bool) -> None:
+        """Temporarily replaces microphone PCM frames with silence (e.g. during relay unlock WAVs)."""
         self._mic_muted = muted
 
     def get_status(self) -> Dict[str, Any]:
+        """Returns current call state, published frame count, and installed media dependency flags."""
         with self._lock:
             return {
                 "in_call": self._active_room_name is not None,
@@ -151,6 +155,7 @@ class GateMediaBridge:
 
     @staticmethod
     def _capture_via_opencv(media_cfg: Any) -> Optional[bytes]:
+        """Opens the V4L2 camera via OpenCV, discards stale warmup frames, and JPEG-encodes one frame."""
         dev = _resolve_camera_index_or_path(media_cfg.camera_device)
         backend = getattr(cv2, "CAP_V4L2", 0) if os.name != "nt" else 0
         cap = cv2.VideoCapture(dev, backend) if backend else cv2.VideoCapture(dev)
@@ -182,6 +187,7 @@ class GateMediaBridge:
 
     @staticmethod
     def _capture_via_ffmpeg(media_cfg: Any) -> Optional[bytes]:
+        """Fallback JPEG snapshot capture invoking `ffmpeg` directly against a V4L2 device."""
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg or not os.path.exists(str(media_cfg.camera_device)):
             return None
@@ -223,6 +229,7 @@ class GateMediaBridge:
         livekit_token: str,
         room_name: str,
     ) -> bool:
+        """Schedules joining a LiveKit room to stream USB camera video and duplex AEC audio."""
         if rtc is None:
             logger.error("Python 'livekit' SDK is not installed — cannot join WebRTC room.")
             return False
@@ -240,6 +247,7 @@ class GateMediaBridge:
         return True
 
     def leave_call(self, call_id: Optional[str] = None) -> None:
+        """Leaves the active LiveKit room and releases camera and audio devices synchronously."""
         if self._loop is None or not self._loop.is_running():
             return
         fut = asyncio.run_coroutine_threadsafe(
@@ -258,6 +266,7 @@ class GateMediaBridge:
         livekit_token: str,
         room_name: str,
     ) -> None:
+        """Stops any previous LiveKit session before starting a new call/preview task."""
         await self._stop_current_session(expected_call_id=None)
         stop_event = asyncio.Event()
         self._session_stop_event = stop_event
@@ -278,6 +287,7 @@ class GateMediaBridge:
         )
 
     async def _stop_current_session(self, expected_call_id: Optional[str]) -> None:
+        """Cancels the active LiveKit session task if it matches `expected_call_id` (or unconditionally)."""
         with self._lock:
             if (
                 expected_call_id is not None
@@ -314,6 +324,7 @@ class GateMediaBridge:
         room_name: str,
         stop_event: asyncio.Event,
     ) -> None:
+        """Connects to LiveKit, publishes camera/mic tracks, subscribes to remote audio, and cleans up."""
         media_cfg = config_manager.settings.media
         room = rtc.Room()
         subtasks: list[asyncio.Task[Any]] = []
@@ -380,6 +391,7 @@ class GateMediaBridge:
             logger.info("Disconnected gate media bridge from room '%s'.", room_name)
 
     async def _pump_usb_camera(self, video_source: Any, stop_event: asyncio.Event) -> None:
+        """Continuously reads V4L2 frames via OpenCV and pushes RGBA buffers into LiveKit VideoSource."""
         media_cfg = config_manager.settings.media
         dev = _resolve_camera_index_or_path(media_cfg.camera_device)
         frame_interval = 1.0 / float(max(5, media_cfg.fps))
@@ -421,6 +433,7 @@ class GateMediaBridge:
             await asyncio.to_thread(cap.release)
 
     async def _pump_microphone(self, audio_source: Any, stop_event: asyncio.Event) -> None:
+        """Captures 20 ms int16 PCM chunks from the AEC/microphone input and publishes to LiveKit."""
         media_cfg = config_manager.settings.media
         sr = media_cfg.audio_sample_rate
         ch = media_cfg.audio_channels
@@ -464,6 +477,7 @@ class GateMediaBridge:
             stream.close()
 
     async def _play_remote_audio_track(self, track: Any, stop_event: asyncio.Event) -> None:
+        """Receives decoded PCM frames from a remote mobile participant and writes them to the speaker."""
         if sd is None:
             return
         media_cfg = config_manager.settings.media

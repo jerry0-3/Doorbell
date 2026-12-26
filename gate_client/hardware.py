@@ -59,6 +59,7 @@ _state = _HardwareState()
 # =====================================================================
 
 def _bias_map() -> Dict[str, Any]:
+    """Maps string bias names from config to `gpiod.line.Bias` enum values."""
     if not HAS_GPIOD:
         return {}
     return {
@@ -69,6 +70,7 @@ def _bias_map() -> Dict[str, Any]:
 
 
 def _make_input_settings(pin_cfg: GpioInputConfig) -> Any:
+    """Builds `gpiod.LineSettings` for a digital input line (button or mailbox reed switch)."""
     return gpiod.LineSettings(
         direction=Direction.INPUT,
         bias=_bias_map()[pin_cfg.bias],
@@ -77,6 +79,7 @@ def _make_input_settings(pin_cfg: GpioInputConfig) -> Any:
 
 
 def _make_output_settings(pin_cfg: GpioOutputConfig, initial_active: bool = False) -> Any:
+    """Builds `gpiod.LineSettings` for a push-pull output line (relay, LED, or buzzer)."""
     return gpiod.LineSettings(
         direction=Direction.OUTPUT,
         drive=Drive.PUSH_PULL,
@@ -86,6 +89,7 @@ def _make_output_settings(pin_cfg: GpioOutputConfig, initial_active: bool = Fals
 
 
 def _set_line_unlocked(pin_cfg: Optional[GpioOutputConfig], active: bool) -> None:
+    """Drives a configured GPIO output line while caller already holds `_state.gpio_lock`."""
     req = _state.gpio_request
     if pin_cfg is None or req is None:
         return
@@ -94,12 +98,14 @@ def _set_line_unlocked(pin_cfg: Optional[GpioOutputConfig], active: bool) -> Non
 
 
 def _cancel_feedback_timer_unlocked() -> None:
+    """Cancels any pending auto-reset feedback timer while holding `_state.gpio_lock`."""
     if _state.feedback_timer is not None:
         _state.feedback_timer.cancel()
         _state.feedback_timer = None
 
 
 def _schedule_reset_unlocked(delay_sec: float) -> None:
+    """Schedules `_reset_after_feedback` to turn off relays/LEDs after `delay_sec`."""
     _cancel_feedback_timer_unlocked()
     timer = threading.Timer(delay_sec, _reset_after_feedback)
     timer.daemon = True
@@ -108,6 +114,7 @@ def _schedule_reset_unlocked(delay_sec: float) -> None:
 
 
 def _open_gpio_lines_unlocked(cfg: GateAppConfig) -> None:
+    """Requests all configured GPIO lines from the Linux character device via libgpiod v2."""
     if not HAS_GPIOD:
         logger.warning("libgpiod is not installed — GPIO operating in dry-run mode.")
         return
@@ -147,6 +154,7 @@ def _open_gpio_lines_unlocked(cfg: GateAppConfig) -> None:
 
 
 def _release_gpio_unlocked(cfg: GateAppConfig) -> None:
+    """Safely de-energizes all outputs and releases the libgpiod line request handle."""
     req = _state.gpio_request
     if req is None:
         return
@@ -170,18 +178,21 @@ def _release_gpio_unlocked(cfg: GateAppConfig) -> None:
 
 
 def init_gpio() -> None:
+    """Initializes configured GPIO lines once in a thread-safe manner."""
     with _state.gpio_lock:
         if _state.gpio_request is None:
             _open_gpio_lines_unlocked(config_manager.settings)
 
 
 def cleanup_gpio() -> None:
+    """Cancels timers and releases all GPIO lines during shutdown."""
     with _state.gpio_lock:
         _cancel_feedback_timer_unlocked()
         _release_gpio_unlocked(config_manager.settings)
 
 
 def handle_gpio_config_reload(old_cfg: GateAppConfig, new_cfg: GateAppConfig) -> None:
+    """Re-requests kernel GPIO lines if pin assignments or mailbox hardware flags changed."""
     gpio_changed = old_cfg.gpio != new_cfg.gpio
     mailbox_hw_changed = (
         old_cfg.mailbox.enabled != new_cfg.mailbox.enabled
@@ -200,6 +211,7 @@ def handle_gpio_config_reload(old_cfg: GateAppConfig, new_cfg: GateAppConfig) ->
 
 
 def get_led_mode_name() -> str:
+    """Returns the current blue status LED operating mode name."""
     with _state.gpio_lock:
         return _state.led_mode.name
 
@@ -209,6 +221,7 @@ def get_led_mode_name() -> str:
 # =====================================================================
 
 def update_status_led(now: float) -> None:
+    """Drives the blue LED heartbeat blink (normal) or rapid pulse (doorbell waiting)."""
     with _state.gpio_lock:
         if _state.led_mode is LedMode.OVERRIDE:
             return
@@ -221,6 +234,7 @@ def update_status_led(now: float) -> None:
 
 
 def _beep_pattern(count: int, on_sec: float = 0.15, off_sec: float = 0.15) -> None:
+    """Pulses the GPIO buzzer `count` times synchronously (invoked on a worker thread)."""
     for i in range(count):
         with _state.gpio_lock:
             _set_line_unlocked(config_manager.settings.gpio.buzzer, True)
@@ -232,6 +246,7 @@ def _beep_pattern(count: int, on_sec: float = 0.15, off_sec: float = 0.15) -> No
 
 
 def trigger_buzzer_beeps(count: int = 2, on_sec: float = 0.15, off_sec: float = 0.15) -> None:
+    """Starts a non-blocking beep sequence on the optional GPIO buzzer."""
     if config_manager.settings.gpio.buzzer is None:
         return
     threading.Thread(
@@ -242,6 +257,7 @@ def trigger_buzzer_beeps(count: int = 2, on_sec: float = 0.15, off_sec: float = 
 
 
 def _reset_after_feedback() -> None:
+    """Resets gate relay, buzzer, and indicator LEDs back to idle NORMAL state."""
     gpio_cfg = config_manager.settings.gpio
     with _state.gpio_lock:
         _set_line_unlocked(gpio_cfg.gate, False)
@@ -254,6 +270,7 @@ def _reset_after_feedback() -> None:
 
 
 def signal_doorbell_pressed() -> None:
+    """Activates waiting LED animation, buzzer chime, and doorbell WAV feedback after a ring."""
     cfg = config_manager.settings
     with _state.gpio_lock:
         _set_line_unlocked(cfg.gpio.led_red, False)
@@ -268,6 +285,7 @@ def signal_doorbell_pressed() -> None:
 
 
 def signal_doorbell_failed() -> None:
+    """Shows red error LED, double beep, and rejection WAV if Centrala cannot be reached."""
     cfg = config_manager.settings
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
@@ -282,6 +300,7 @@ def signal_doorbell_failed() -> None:
 
 
 def cancel_doorbell_waiting() -> None:
+    """Returns the blue LED from DOORBELL_WAITING to normal heartbeat when ringing ends."""
     with _state.gpio_lock:
         if _state.led_mode is LedMode.DOORBELL_WAITING:
             _cancel_feedback_timer_unlocked()
@@ -289,6 +308,7 @@ def cancel_doorbell_waiting() -> None:
 
 
 def set_rfid_waiting_state() -> None:
+    """Lights solid blue LED while an RFID card tag is being verified with `auth_server`."""
     gpio_cfg = config_manager.settings.gpio
     with _state.gpio_lock:
         _cancel_feedback_timer_unlocked()
@@ -314,6 +334,7 @@ def open_gate(duration_override: Optional[float] = None, play_sound: bool = True
 
 
 def signal_rfid_accepted() -> None:
+    """Unlocks the gate relay with green LED, buzzer, and confirmation audio for an accepted RFID tag."""
     cfg = config_manager.settings
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
@@ -327,6 +348,7 @@ def signal_rfid_accepted() -> None:
 
 
 def signal_rfid_rejected() -> None:
+    """Indicates an unauthorized RFID tag with red LED, triple beep, and rejection audio."""
     cfg = config_manager.settings
     with _state.gpio_lock:
         _state.led_mode = LedMode.OVERRIDE
@@ -369,6 +391,7 @@ def set_diagnostic_led_pattern(mode: str, duration_sec: float = 3.0) -> None:
 # =====================================================================
 
 def read_button_state() -> str:
+    """Reads the physical doorbell GPIO button and returns `'1'` when pressed or `'0'` otherwise."""
     with _state.gpio_lock:
         req = _state.gpio_request
         if req is None:
@@ -383,6 +406,7 @@ def read_button_state() -> str:
 
 
 def read_mailbox_sensor() -> bool:
+    """Returns `True` when the optional mailbox reed/optical sensor reports mail present."""
     mb_cfg = config_manager.settings.mailbox
     if not mb_cfg.enabled:
         return False
@@ -400,6 +424,7 @@ def read_mailbox_sensor() -> bool:
 
 
 def set_mailbox_led(has_mail: bool) -> None:
+    """Turns the optional local mailbox indicator LED on or off."""
     mb_cfg = config_manager.settings.mailbox
     if not mb_cfg.enabled:
         return
@@ -439,6 +464,7 @@ def resolve_audio_player_command(sound_file: str) -> List[str]:
 
 
 def _audio_worker() -> None:
+    """Background consumer playing queued WAV prompt sequences one at a time."""
     while True:
         sound_files = _state.audio_queue.get()
         try:
@@ -479,6 +505,7 @@ def _audio_worker() -> None:
 
 
 def _ensure_audio_worker() -> None:
+    """Lazily spawns the single background audio playback worker thread."""
     if _state.audio_worker_started:
         return
     with _state.audio_worker_lock:
@@ -492,6 +519,7 @@ def _ensure_audio_worker() -> None:
 
 
 def play_audio_sequence(*sound_files: str) -> None:
+    """Enqueues a sequence of WAV file paths for non-blocking sequential playback."""
     files = tuple(f for f in sound_files if f)
     if not files:
         return

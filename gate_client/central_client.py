@@ -40,9 +40,11 @@ class CentralClient:
 
     @property
     def is_ws_connected(self) -> bool:
+        """Returns `True` if the control WebSocket to DoorbellCentral is currently open."""
         return self._ws_connected
 
     def get_status(self) -> Dict[str, Any]:
+        """Returns diagnostic metadata about the Centrala connection for `gate-ctl status`."""
         cfg = config_manager.settings.central
         return {
             "gate_id": cfg.gate_id,
@@ -53,6 +55,7 @@ class CentralClient:
         }
 
     def start_background(self) -> None:
+        """Starts the auto-reconnecting WebSocket client in a daemon thread."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -62,14 +65,17 @@ class CentralClient:
         self._thread.start()
 
     def stop(self) -> None:
+        """Signals the WebSocket loop to stop and waits briefly for thread termination."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
 
     def _run_thread(self) -> None:
+        """Entry point for the background thread running the asyncio WebSocket event loop."""
         asyncio.run(self._ws_loop())
 
     async def _ws_loop(self) -> None:
+        """Maintains a persistent authenticated WebSocket with exponential reconnect backoff."""
         backoff = config_manager.settings.central.reconnect_min_sec
         while not self._stop_event.is_set():
             cfg = config_manager.settings.central
@@ -174,6 +180,7 @@ class CentralClient:
     # =====================================================================
 
     def _headers(self) -> Dict[str, str]:
+        """Builds HTTP authentication headers containing the gate's `X-Gate-Secret`."""
         return {"X-Gate-Secret": config_manager.settings.central.shared_secret}
 
     def send_ring(
@@ -235,6 +242,7 @@ class CentralClient:
             return None
 
     def report_mailbox_state(self, has_mail: bool) -> bool:
+        """Posts a mailbox occupancy transition (`has_mail`) to DoorbellCentral."""
         cfg = config_manager.settings.central
         url = f"{cfg.effective_base_url}/internal/gates/{cfg.gate_id}/mailbox"
         try:
@@ -251,6 +259,7 @@ class CentralClient:
             return False
 
     def ping_central_http(self) -> Dict[str, Any]:
+        """Verifies gate HTTP authentication and returns Centrala's view of this gate."""
         cfg = config_manager.settings.central
         url = f"{cfg.effective_base_url}/internal/gates/{cfg.gate_id}/ping"
         resp = requests.post(url, headers=self._headers(), timeout=cfg.request_timeout_sec)
@@ -258,6 +267,7 @@ class CentralClient:
         return resp.json()
 
     def request_test_webrtc_token(self) -> Dict[str, Any]:
+        """Requests a short-lived diagnostic LiveKit room token from DoorbellCentral."""
         cfg = config_manager.settings.central
         url = f"{cfg.effective_base_url}/internal/gates/{cfg.gate_id}/test-webrtc"
         resp = requests.post(url, headers=self._headers(), timeout=cfg.request_timeout_sec)

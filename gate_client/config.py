@@ -37,10 +37,12 @@ class CentralServerConfig(BaseModel):
 
     @property
     def effective_base_url(self) -> str:
+        """Returns the DoorbellCentral HTTP base URL without a trailing slash."""
         return self.base_url.rstrip("/")
 
     @property
     def effective_ws_url(self) -> str:
+        """Resolves the gate WebSocket endpoint URL from `ws_url` or by converting `base_url`."""
         if self.ws_url:
             return self.ws_url.rstrip("/")
         base = self.effective_base_url
@@ -262,6 +264,7 @@ ReloadCallback = Callable[[GateAppConfig, GateAppConfig], None]
 def _get_files_signature(
     default_path: Path = DEFAULT_CFG_PATH, local_path: Path = LOCAL_CFG_PATH
 ) -> Tuple[Tuple[float, int], Tuple[float, int]]:
+    """Returns `(mtime, size)` tuples for default and local config files to detect edits cheaply."""
     def _stat_pair(path: Path) -> Tuple[float, int]:
         if not path.exists():
             return 0.0, 0
@@ -293,13 +296,16 @@ class HotReloadGateConfigManager:
 
     @property
     def settings(self) -> GateAppConfig:
+        """Returns the currently active validated `GateAppConfig` snapshot."""
         return self._settings
 
     def register_reload_callback(self, callback: ReloadCallback) -> None:
+        """Registers a listener invoked with `(old_cfg, new_cfg)` after a hot-reload."""
         with self._lock:
             self._callbacks.append(callback)
 
     def check_and_reload(self, force: bool = False) -> bool:
+        """Polls config file signatures and atomically reloads settings if modified."""
         now = time.monotonic()
         if not force and (now - self._last_check_time) < self._check_interval_sec:
             return False

@@ -48,6 +48,7 @@ _recent_reads: Deque[Dict[str, Any]] = deque(maxlen=25)
 
 
 def get_recent_rfid_reads() -> List[Dict[str, Any]]:
+    """Returns a copy of the bounded ring buffer of recent UART button and RFID events."""
     with _recent_reads_lock:
         return list(_recent_reads)
 
@@ -59,6 +60,7 @@ def _record_serial_event(
     granted: Optional[bool] = None,
     target_id: Optional[str] = None,
 ) -> None:
+    """Appends a timestamped UART event to the in-memory diagnostic ring buffer."""
     with _recent_reads_lock:
         _recent_reads.append(
             {
